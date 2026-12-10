@@ -24,8 +24,9 @@ import requests
 import shlex
 import html as _html
 import hashlib
+import random
 from premium_emoji import premiumize_html, leading_button_icon
-from ui_theme import (header, divider, badge, meter, section, bullet,
+from ui_theme import (header, divider, badge, meter, section, bullet, gradient_bar,
                       spinner_frames, animate_edit, BRAND)
 
 # Optional: Pillow renders the console as a coloured image. Without it, the console uses plain text mode.
@@ -58,6 +59,20 @@ def keep_alive():
 
 # --- Performance tuning (keeps features, pricing and permissions unchanged) ---
 FAST_LAUNCH_GAP = 0.08       # brief scheduling yield between bulk launches
+_BOT_STARTED_AT = time.time()
+
+def _fmt_uptime(seconds):
+    try:
+        seconds = int(seconds)
+    except Exception:
+        seconds = 0
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60}s"
+    if seconds < 86400:
+        return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+    return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
 FAST_STATUS_DELAY = 0.25     # UI status refresh after starting a process
 FAST_RESTART_GAP = 0.25      # short settle time after a process has been stopped
 FAST_RESUME_SETTLE = 3      # allow resumed processes to register before first state save
@@ -99,6 +114,9 @@ ADMIN_ZIP_LIMIT = 20  # admins: max 20 ZIP projects
 # Storage limit (total size of all files). Unlimited for VIP, admins and owner.
 FREE_STORAGE_LIMIT = 10 * 1024 * 1024  # 10 MB
 DEFAULT_VIP_PRICE = "7 days = 30 rs\n15 days = 50 rs\n30 days = 80 rs\nPermanent = 599 rs"
+DEFAULT_BOOST_PRICE = ("💾 +50 MB storage\n💾 +200 MB storage\n💾 +1 GB storage\n"
+                       "🤖 +1 / +3 / +5 running scripts\n📦 +5 / +20 ZIP projects\n"
+                       "🔄 Unlimited auto-restart (never stops after crashes)")
 
 # Create necessary directories
 os.makedirs(UPLOAD_BOTS_DIR, exist_ok=True)
@@ -129,6 +147,9 @@ launch_info = {}  # {script_key: {'owner', 'file', 'path', 'folder', 'type', 'ms
 user_subscriptions = {}
 user_files = {}
 active_users = set()
+user_profiles_mem = {}  # {user_id: {first_name,last_name,username,language_code,joined_at,last_seen_at}}
+script_restart_hours = {}  # {(user_id, base_file_name): hour 0-23} daily auto-restart
+user_boosts_mem = {}  # {user_id: {storage_mb, running, zip, autoheal}} paid add-ons granted by admins
 admin_ids = {ADMIN_ID, OWNER_ID}
 banned_users = set()
 user_limits = {}  # Custom limits per user
@@ -305,8 +326,47 @@ def _quote_html(text, parse_mode, limit):
         if pm.startswith('markdown'):
             body = _md_to_html(body)
     body = premiumize_html(body)
-    quoted = '<blockquote>' + body + '</blockquote>'
+    if len(body) > 800:   # long cards collapse into a luxury expandable quote
+        quoted = '<blockquote expandable>' + body + '</blockquote>'
+    else:
+        quoted = '<blockquote>' + body + '</blockquote>'
     return (quoted, 'HTML') if len(quoted) <= limit else None
+
+# Telegram premium message effects (sparkle overlays on sent messages).
+# If a client/API rejects an effect, wrappers below retry without it.
+EFFECT_PARTY = '5046509860389126442'    # 🎉
+EFFECT_FIRE = '5104841245755180586'     # 🔥
+EFFECT_HEART = '5159385139981059251'    # ❤️
+EFFECT_THUMBSUP = '5107584321108051014' # 👍
+
+_sticker_cache = {}
+
+def _premium_sticker_file_id(alt='🎉'):
+    """Animated sticker file_id for a glyph from PREMIUM_STICKER_PACK (default AnimatedEmojies)."""
+    if alt in _sticker_cache:
+        return _sticker_cache[alt]
+    fid = None
+    try:
+        ss = bot.get_sticker_set(os.getenv('PREMIUM_STICKER_PACK', 'AnimatedEmojies'))
+        stickers = getattr(ss, 'stickers', None) or []
+        chosen = next((s for s in stickers if getattr(s, 'emoji', None) == alt), None) or (stickers[0] if stickers else None)
+        fid = getattr(chosen, 'file_id', None) if chosen else None
+    except Exception as e:
+        logger.debug(f"Premium sticker pack lookup failed: {e}")
+    _sticker_cache[alt] = fid
+    return fid
+
+def _send_premium_sticker(chat_id, alt='🎉'):
+    fid = _premium_sticker_file_id(alt)
+    if not fid:
+        return False
+    try:
+        bot.send_sticker(chat_id, fid)
+        return True
+    except Exception as e:
+        logger.debug(f"Premium sticker send failed: {e}")
+        _sticker_cache.pop(alt, None)
+        return False
 
 def _is_parse_error(e):
     s = str(e).lower()
@@ -320,10 +380,24 @@ def _q_send_message(self, chat_id, text, parse_mode=None, *args, **kwargs):
         try:
             msg = _ORIG['send_message'](self, chat_id, q[0], parse_mode=q[1], **kwargs)
         except Exception as e:
-            if not _is_parse_error(e):
+            if 'message_effect_id' in kwargs:   # effect rejected: retry plain
+                kwargs.pop('message_effect_id')
+                try:
+                    msg = _ORIG['send_message'](self, chat_id, q[0], parse_mode=q[1], **kwargs)
+                except Exception as e2:
+                    if not _is_parse_error(e2):
+                        raise
+            elif not _is_parse_error(e):
                 raise
     if msg is None:
-        msg = _ORIG['send_message'](self, chat_id, text, parse_mode, *args, **kwargs)
+        try:
+            msg = _ORIG['send_message'](self, chat_id, text, parse_mode, *args, **kwargs)
+        except Exception as e:
+            if 'message_effect_id' in kwargs:
+                kwargs.pop('message_effect_id')
+                msg = _ORIG['send_message'](self, chat_id, text, parse_mode, *args, **kwargs)
+            else:
+                raise
     if not keep:
         _schedule_auto_delete(msg, kwargs.get('reply_markup'))
     return msg
@@ -353,10 +427,23 @@ def _make_caption_wrapper(name, auto_delete=False):
                 try:
                     msg = orig(self, *args, **dict(kwargs, caption=q[0], parse_mode=q[1]))
                 except Exception as e:
-                    if not _is_parse_error(e):
+                    if 'message_effect_id' in kwargs:   # effect rejected: retry plain
+                        _kw = {k2: v2 for k2, v2 in kwargs.items() if k2 != 'message_effect_id'}
+                        try:
+                            msg = orig(self, *args, **dict(_kw, caption=q[0], parse_mode=q[1]))
+                        except Exception as e2:
+                            if not _is_parse_error(e2):
+                                raise
+                    elif not _is_parse_error(e):
                         raise
         if msg is None:
-            msg = orig(self, *args, **kwargs)
+            try:
+                msg = orig(self, *args, **kwargs)
+            except Exception as e:
+                if 'message_effect_id' in kwargs:
+                    msg = orig(self, *args, **{k2: v2 for k2, v2 in kwargs.items() if k2 != 'message_effect_id'})
+                else:
+                    raise
         if auto_delete and not keep:
             _schedule_auto_delete(msg, kwargs.get('reply_markup'))
         return msg
@@ -410,6 +497,16 @@ def init_db():
                       PRIMARY KEY (user_id, project))''')
         c.execute('''CREATE TABLE IF NOT EXISTS active_users
                      (user_id INTEGER PRIMARY KEY, join_date TEXT, last_seen TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS user_profiles
+                     (user_id INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT,
+                      username TEXT, language_code TEXT, joined_at TEXT, last_seen_at TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS script_schedules
+                     (user_id INTEGER, file_name TEXT, restart_hour INTEGER,
+                      PRIMARY KEY (user_id, file_name))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS user_boosts
+                     (user_id INTEGER PRIMARY KEY, storage_mb INTEGER DEFAULT 0,
+                      extra_running INTEGER DEFAULT 0, extra_zip INTEGER DEFAULT 0,
+                      autoheal_unlimited INTEGER DEFAULT 0, updated_at TEXT, updated_by INTEGER)''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins
                      (user_id INTEGER PRIMARY KEY, added_by INTEGER, added_date TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS banned_users
@@ -473,6 +570,33 @@ def load_data():
         # Load active users
         c.execute('SELECT user_id FROM active_users')
         active_users.update(user_id for (user_id,) in c.fetchall())
+
+        # Load user profiles (name/username/language saved on every /start)
+        try:
+            c.execute('SELECT user_id, first_name, last_name, username, language_code, joined_at, last_seen_at FROM user_profiles')
+            for uid, fn, ln, un, lc, ja, ls in c.fetchall():
+                user_profiles_mem[uid] = {'first_name': fn, 'last_name': ln, 'username': un,
+                                          'language_code': lc, 'joined_at': ja, 'last_seen_at': ls}
+        except Exception as e:
+            logger.warning(f"Could not load user_profiles: {e}")
+
+        # Load daily restart schedules
+        try:
+            c.execute('SELECT user_id, file_name, restart_hour FROM script_schedules')
+            for _uid, _fn, _hr in c.fetchall():
+                if _hr is not None and 0 <= int(_hr) <= 23:
+                    script_restart_hours[(int(_uid), _fn)] = int(_hr)
+        except Exception as e:
+            logger.warning(f"Could not load script_schedules: {e}")
+
+        # Load paid boosts
+        try:
+            c.execute('SELECT user_id, storage_mb, extra_running, extra_zip, autoheal_unlimited FROM user_boosts')
+            for _uid, _smb, _er, _ez, _ah in c.fetchall():
+                user_boosts_mem[int(_uid)] = {'storage_mb': int(_smb or 0), 'running': int(_er or 0),
+                                              'zip': int(_ez or 0), 'autoheal': int(_ah or 0)}
+        except Exception as e:
+            logger.warning(f"Could not load user_boosts: {e}")
 
         # Load admins
         c.execute('SELECT user_id FROM admins')
@@ -800,14 +924,15 @@ def get_user_file_count(user_id):
     return sum(1 for fn, _ in user_files.get(user_id, []) if '/' not in fn)
 
 def get_user_zip_limit(user_id):
-    """Max ZIP projects a user can keep."""
+    """Max ZIP projects a user can keep (tier limit + paid boost)."""
     if user_id == OWNER_ID: return OWNER_ZIP_LIMIT
     if user_id in admin_ids: return ADMIN_ZIP_LIMIT
-    if user_id in user_limits: return user_limits[user_id]
-    if user_id in vip_users: return VIP_ZIP_LIMIT
-    if user_id in user_subscriptions and user_subscriptions[user_id]['expiry'] > datetime.now():
-        return SUBSCRIBED_ZIP_LIMIT
-    return FREE_ZIP_LIMIT
+    if user_id in user_limits: base = user_limits[user_id]
+    elif user_id in vip_users: base = VIP_ZIP_LIMIT
+    elif user_id in user_subscriptions and user_subscriptions[user_id]['expiry'] > datetime.now():
+        base = SUBSCRIBED_ZIP_LIMIT
+    else: base = FREE_ZIP_LIMIT
+    return base + _user_boost(user_id)['zip']
 
 def get_user_zip_projects(user_id):
     """ZIP projects of a user, oldest first: [(project_name, uploaded_at_timestamp)]"""
@@ -913,6 +1038,26 @@ MAX_RUNNING_TOTAL = max(1, _env_int('MAX_RUNNING_TOTAL', 25))
 MAX_RUNNING_PER_USER = max(1, _env_int('MAX_RUNNING_PER_USER', 3))
 HOST_MEM_LIMIT_PERCENT = min(99, max(50, _env_int('HOST_MEM_LIMIT_PERCENT', 88)))
 
+def _cgroup_memory():
+    """(usage_bytes, limit_bytes) of this container, or None if unavailable."""
+    pairs = [
+        (os.path.join('/sys/fs/cgroup', 'memory.max'), os.path.join('/sys/fs/cgroup', 'memory.current')),
+        (os.path.join('/sys/fs/cgroup', 'memory', 'memory.limit_in_bytes'),
+         os.path.join('/sys/fs/cgroup', 'memory', 'memory.usage_in_bytes')),
+    ]
+    for limit_path, usage_path in pairs:
+        try:
+            with open(limit_path) as f:
+                limit = int(f.read().strip())
+            if limit <= 0 or limit >= (1 << 62):
+                continue
+            with open(usage_path) as f:
+                usage = int(f.read().strip())
+            return usage, limit
+        except Exception:
+            continue
+    return None
+
 def _cgroup_memory_percent(base='/sys/fs/cgroup'):
     """Memory usage % of this container's cgroup limit, or None if unavailable.
 
@@ -966,9 +1111,12 @@ def _running_counts():
     return total, counts
 
 def _launch_block_reason(script_owner_id, script_key):
-    """None = OK to launch. Otherwise a user-facing reason. Prevents OOM storms."""
-    if is_bot_running(script_owner_id, _key_file_name(script_key)):
-        return f"'{_key_file_name(script_key)}' is already running."
+    """None = OK to launch. Otherwise a user-facing reason. Prevents OOM storms.
+
+    Note: an already-running identical file is NOT a block anymore - the same
+    file (or same-named file in another folder) can run as instance #2, #3...
+    (see _find_free_instance). Total/per-user caps still count instances.
+    """
     mem = _host_memory_percent()
     if mem >= HOST_MEM_LIMIT_PERCENT:
         logger.warning(f"[GUARD] Launch blocked: host RAM {mem:.0f}% >= {HOST_MEM_LIMIT_PERCENT}%")
@@ -979,14 +1127,246 @@ def _launch_block_reason(script_owner_id, script_key):
         logger.warning(f"[GUARD] Launch blocked: {total} scripts running (cap {MAX_RUNNING_TOTAL})")
         return (f"Server script limit reached ({total}/{MAX_RUNNING_TOTAL} running). "
                 "Please try again later.")
-    if script_owner_id != OWNER_ID and counts.get(script_owner_id, 0) >= MAX_RUNNING_PER_USER:
-        return (f"You already have {MAX_RUNNING_PER_USER} scripts running. "
-                "Stop one first (limit: MAX_RUNNING_PER_USER).")
+    if script_owner_id != OWNER_ID:
+        _per_user_cap = MAX_RUNNING_PER_USER + _user_boost(script_owner_id)['running']
+        if counts.get(script_owner_id, 0) >= _per_user_cap:
+            return (f"You already have {_per_user_cap} scripts running. "
+                    "Stop one first, or buy a 🤖 running boost from the admin.")
     return None
 
 def _key_file_name(script_key):
     # script_key is "<owner_id>_<file_name>"; file names may contain underscores.
     return script_key.split('_', 1)[1] if '_' in script_key else script_key
+
+# --- Multi-instance identity: same file/folder can run more than once ---
+# Instance 1 keeps the legacy key "<owner>_<file>"; instance n>1 uses
+# "<owner>_<file>#<n>". Display names in callbacks carry the #n suffix so
+# Stop/Restart/Logs/Console buttons target the right process, while DB
+# lookups always use the base (folder-qualified) file name.
+_INST_RE = re.compile(r'#(\d+)$')
+
+def _inst_number(name):
+    m = _INST_RE.search(name or '')
+    return int(m.group(1)) if m else 1
+
+def _base_file_name(name):
+    return _INST_RE.sub('', name or '')
+
+def _instance_key(owner_id, base_file, n=1):
+    return f"{owner_id}_{base_file}" if n == 1 else f"{owner_id}_{base_file}#{n}"
+
+def _proc_alive(info):
+    proc = info.get('process') if isinstance(info, dict) else None
+    if proc is None:
+        return False
+    try:
+        return proc.poll() is None
+    except Exception:
+        return False
+
+def _find_free_instance(owner_id, base_file):
+    """Return (instance_key, n) for the lowest free slot of this file."""
+    n = 1
+    while True:
+        key = _instance_key(owner_id, base_file, n)
+        info = bot_scripts.get(key)
+        if info is None or not _proc_alive(info):
+            return key, n
+        n += 1
+
+def _running_instance_keys(owner_id, base_file):
+    keys = []
+    for n in range(1, 20):
+        key = _instance_key(owner_id, base_file, n)
+        info = bot_scripts.get(key)
+        if info is not None and _proc_alive(info):
+            keys.append(key)
+    return keys
+
+def _kill_instance_key(key):
+    info = bot_scripts.pop(key, None)
+    launch_info.pop(key, None)
+    if info:
+        kill_process_tree(info)
+        return 1
+    return 0
+
+def _kill_all_instances(owner_id, base_file):
+    killed = 0
+    for key in _running_instance_keys(owner_id, base_file):
+        killed += _kill_instance_key(key)
+    # also drop dead entries for this file
+    for n in range(1, 20):
+        key = _instance_key(owner_id, base_file, n)
+        if key in bot_scripts:
+            _kill_instance_key(key)
+    return killed
+
+def _log_path_for(user_folder, display_name):
+    """Log path matching run_script naming: <stem>.log / <stem>_inst<n>.log"""
+    n = _inst_number(display_name)
+    stem = os.path.splitext(_base_file_name(display_name))[0]
+    return os.path.join(user_folder, f"{stem}.log" if n == 1 else f"{stem}_inst{n}.log")
+
+def set_script_restart_hour(uid, base_file, hour):
+    """Persist daily restart hour (None = off) for one folder-qualified file."""
+    key = (uid, base_file)
+    with DB_LOCK:
+        conn = _db_connect()
+        try:
+            if hour is None:
+                conn.execute('DELETE FROM script_schedules WHERE user_id=? AND file_name=?', (uid, base_file))
+                script_restart_hours.pop(key, None)
+            else:
+                conn.execute('INSERT OR REPLACE INTO script_schedules (user_id, file_name, restart_hour) VALUES (?, ?, ?)',
+                             (uid, base_file, int(hour)))
+                script_restart_hours[key] = int(hour)
+            conn.commit()
+        finally:
+            conn.close()
+
+_BOOST_DEFAULTS = {'storage_mb': 0, 'running': 0, 'zip': 0, 'autoheal': 0}
+
+def _user_boost(uid):
+    return {**_BOOST_DEFAULTS, **(user_boosts_mem.get(uid) or {})}
+
+def _effective_storage_limit(uid):
+    return FREE_STORAGE_LIMIT + _user_boost(uid)['storage_mb'] * 1024 * 1024
+
+def _boost_lines(uid):
+    b = _user_boost(uid)
+    lines = []
+    if b['storage_mb']:
+        lines.append(f"💾 +{b['storage_mb']} MB storage")
+    if b['running']:
+        lines.append(f"🤖 +{b['running']} running script(s)")
+    if b['zip']:
+        lines.append(f"📦 +{b['zip']} ZIP project(s)")
+    if b['autoheal']:
+        lines.append("🔄 Unlimited auto-restart")
+    return lines
+
+def apply_user_boost(uid, kind, amount, by_admin):
+    """Grant a paid boost pack. kind: storage_mb|running|zip|autoheal. Returns new boosts."""
+    amount = int(amount)
+    with DB_LOCK:
+        conn = _db_connect()
+        try:
+            row = conn.execute('SELECT storage_mb, extra_running, extra_zip, autoheal_unlimited FROM user_boosts WHERE user_id=?', (uid,)).fetchone()
+            cur = {'storage_mb': row[0] if row else 0, 'running': row[1] if row else 0,
+                   'zip': row[2] if row else 0, 'autoheal': row[3] if row else 0}
+            if kind == 'storage_mb':
+                cur['storage_mb'] += amount
+            elif kind == 'running':
+                cur['running'] += amount
+            elif kind == 'zip':
+                cur['zip'] += amount
+            elif kind == 'autoheal':
+                cur['autoheal'] = 1
+            conn.execute('''INSERT INTO user_boosts (user_id, storage_mb, extra_running, extra_zip, autoheal_unlimited, updated_at, updated_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET storage_mb=excluded.storage_mb,
+                  extra_running=excluded.extra_running, extra_zip=excluded.extra_zip,
+                  autoheal_unlimited=excluded.autoheal_unlimited,
+                  updated_at=excluded.updated_at, updated_by=excluded.updated_by''',
+                (uid, cur['storage_mb'], cur['running'], cur['zip'], cur['autoheal'], datetime.now().isoformat(), by_admin))
+            conn.commit()
+            user_boosts_mem[uid] = cur
+            logger.info(f"[BOOST] user {uid} +{kind}={amount} by admin {by_admin} -> {cur}")
+            return cur
+        finally:
+            conn.close()
+
+def clear_user_boosts(uid, by_admin):
+    with DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute('DELETE FROM user_boosts WHERE user_id=?', (uid,))
+            conn.commit()
+        finally:
+            conn.close()
+    user_boosts_mem.pop(uid, None)
+    logger.info(f"[BOOST] cleared all boosts of user {uid} by admin {by_admin}")
+
+_sched_last_fired = {}
+
+def _script_schedule_pass(now=None):
+    """One scheduler tick: restart due scripts at their configured hour (once/day each)."""
+    now = now or datetime.now()
+    day = now.strftime('%Y-%m-%d')
+    for (uid, fn), hour in list(script_restart_hours.items()):
+        if hour != now.hour:
+            continue
+        skey = (uid, fn)
+        if _sched_last_fired.get(skey) == day:
+            continue
+        _sched_last_fired[skey] = day
+        keys = _running_instance_keys(uid, fn)
+        if not keys:
+            continue
+        count = len(keys)
+        for k in keys:
+            _kill_instance_key(k)
+        time.sleep(FAST_RESTART_GAP)
+        ftype = next((t for f, t in user_files.get(uid, []) if f == fn), 'py' if fn.lower().endswith('.py') else 'js')
+        path = os.path.join(get_user_folder(uid), fn)
+        if not os.path.exists(path):
+            continue
+        target = run_script if ftype == 'py' else run_js_script
+        for _ in range(count):
+            threading.Thread(target=target, args=(path, uid, get_user_folder(uid), fn, None), daemon=True).start()
+            time.sleep(FAST_LAUNCH_GAP)
+        logger.info(f"[SCHEDULE] daily restart fired for {uid}_{fn} x{count} at {hour:02d}:00")
+
+def script_schedule_loop():
+    while True:
+        try:
+            _script_schedule_pass()
+        except Exception as e:
+            logger.error(f"[SCHEDULE] loop error: {e}", exc_info=True)
+        time.sleep(30)
+
+_expiry_reminded = set()
+
+def _expiry_reminder_pass():
+    """One tick: warn VIP/Premium users at 3/2/1/0 days left (once per day-value)."""
+    now = datetime.now()
+    checks = []
+    for uid, exp in list(vip_expiry.items()):
+        if exp:
+            checks.append((uid, 'VIP', exp))
+    for uid, data in list(user_subscriptions.items()):
+        exp = (data or {}).get('expiry')
+        if exp:
+            checks.append((uid, 'Premium', exp))
+    for uid, kind, exp in checks:
+        try:
+            days = (exp - now).days
+        except Exception:
+            continue
+        if not (0 <= days <= 3):
+            continue
+        marker = (kind, uid, exp.isoformat(), days)
+        if marker in _expiry_reminded:
+            continue
+        _expiry_reminded.add(marker)
+        when = "today" if days == 0 else f"in {days} day(s)"
+        text = (f"{header('EXPIRY REMINDER', '⏳')}\n\n"
+                f"⚠️ Your *{kind}* plan expires *{when}* ({exp.strftime('%d %b %Y')}).\n"
+                f"💎 Renew via 💎 VIP Price to keep unlimited storage & priority slots.")
+        try:
+            bot.send_message(uid, text, parse_mode='Markdown', keep=True, message_effect_id=EFFECT_HEART)
+            logger.info(f"[EXPIRY] reminded {uid} ({kind}, {days}d left)")
+        except Exception as e:
+            logger.debug(f"[EXPIRY] remind {uid} failed: {e}")
+
+def expiry_reminder_loop():
+    while True:
+        try:
+            _expiry_reminder_pass()
+        except Exception as e:
+            logger.error(f"[EXPIRY] loop error: {e}", exc_info=True)
+        time.sleep(1800)
 
 def get_folder_size(folder, exclude=None):
     """Total size (bytes) of all files inside the folder, including subfolders.
@@ -1038,8 +1418,9 @@ def check_storage_quota(user_id, incoming_bytes, replace_path=None):
             used -= os.path.getsize(replace_path)
         except OSError:
             pass
-    ok = (used + incoming_bytes) <= FREE_STORAGE_LIMIT
-    return ok, used, FREE_STORAGE_LIMIT
+    limit = _effective_storage_limit(user_id)
+    ok = (used + incoming_bytes) <= limit
+    return ok, used, limit
 
 def format_storage_size(num_bytes):
     return f"{num_bytes / (1024 * 1024):.2f} MB"
@@ -1048,7 +1429,7 @@ def storage_display_text(user_id):
     used = format_storage_size(get_user_storage_used(user_id))
     if has_unlimited_storage(user_id):
         return f"{used} / Unlimited ♾️"
-    return f"{used} / {format_storage_size(FREE_STORAGE_LIMIT)}"
+    return f"{used} / {format_storage_size(_effective_storage_limit(user_id))}"
 
 def get_server_storage_text():
     """Host disk usage and total size of all user uploads, used in the startup report."""
@@ -1079,7 +1460,7 @@ def storage_blocks_run(owner_id):
     """True if the owner's storage limit is exceeded, so the script will not start."""
     if owner_id is None or has_unlimited_storage(owner_id):
         return False
-    return get_user_storage_used(owner_id) > FREE_STORAGE_LIMIT
+    return get_user_storage_used(owner_id) > _effective_storage_limit(owner_id)
 
 def enforce_storage_limits():
     """Storage limits still apply while hosting: stops running scripts of owners who are over the limit."""
@@ -1092,7 +1473,7 @@ def enforce_storage_limits():
         if has_unlimited_storage(owner):
             continue
         used = get_user_storage_used(owner)
-        if used <= FREE_STORAGE_LIMIT:
+        if used <= _effective_storage_limit(owner):
             continue
         logger.warning(f"[STORAGE] {owner} used {used} bytes (> limit). Stopping {len(keys)} running script(s).")
         for key in keys:
@@ -1106,7 +1487,7 @@ def enforce_storage_limits():
             launch_info.pop(key, None)   # storage limit stop: self-heal must not restart it
         try:
             bot.send_message(owner,
-                f"⚠️ Storage limit ({format_storage_size(FREE_STORAGE_LIMIT)}) exceeded.\n"
+                f"⚠️ Storage limit ({format_storage_size(_effective_storage_limit(owner))}) exceeded.\n"
                 f"📦 Your storage: {format_storage_size(used)}\n"
                 f"Your running script(s) have been stopped. Delete files (/checkfiles) "
                 f"then start again, or get VIP (💎 VIP Price).")
@@ -1121,8 +1502,8 @@ def storage_monitor_loop(interval=15):
             logger.error(f"[STORAGE] monitor error: {e}", exc_info=True)
         time.sleep(interval)
 
-def is_bot_running(script_owner_id, file_name):
-    """Check if a bot script is currently running for a specific user"""
+def _is_exact_running(script_owner_id, file_name):
+    """Check one exact instance key (file_name may carry a #n suffix)."""
     script_key = f"{script_owner_id}_{file_name}"
     script_info = bot_scripts.get(script_key)
     if script_info and script_info.get('process'):
@@ -1152,6 +1533,15 @@ def is_bot_running(script_owner_id, file_name):
         except Exception as e:
             logger.error(f"Error checking process status for {script_key}: {e}", exc_info=True)
             return False
+    return False
+
+def is_bot_running(script_owner_id, file_name):
+    """True if this exact instance runs - or, for a base file name, if ANY
+    instance of it runs (status icons). Exact #n names check only that slot."""
+    if _is_exact_running(script_owner_id, file_name):
+        return True
+    if '#' not in (file_name or ''):
+        return bool(_running_instance_keys(script_owner_id, file_name))
     return False
 
 def kill_process_tree(process_info):
@@ -1548,6 +1938,66 @@ def add_active_user(user_id):
         except Exception as e: logger.error(f"❌ Unexpected error adding active user {user_id}: {e}", exc_info=True)
         finally: conn.close()
 
+def save_user_profile(from_user):
+    """Persist Telegram profile (name/username/language) + last_seen. Called on every /start."""
+    if from_user is None or getattr(from_user, 'id', None) is None:
+        return
+    uid = from_user.id
+    now = datetime.now().isoformat()
+    first = getattr(from_user, 'first_name', None) or ''
+    last = getattr(from_user, 'last_name', None) or ''
+    username = getattr(from_user, 'username', None) or None
+    lang = getattr(from_user, 'language_code', None) or None
+    user_profiles_mem[uid] = {'first_name': first, 'last_name': last, 'username': username,
+                              'language_code': lang,
+                              'joined_at': (user_profiles_mem.get(uid) or {}).get('joined_at') or now,
+                              'last_seen_at': now}
+    with DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute('''INSERT INTO user_profiles
+                (user_id, first_name, last_name, username, language_code, joined_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                  first_name=excluded.first_name, last_name=excluded.last_name,
+                  username=excluded.username, language_code=excluded.language_code,
+                  last_seen_at=excluded.last_seen_at''',
+                (uid, first, last, username, lang, now, now))
+            conn.commit()
+        except Exception as e:
+            logger.error(f"Error saving user profile {uid}: {e}", exc_info=True)
+        finally:
+            conn.close()
+
+def _get_user_profile(uid):
+    prof = user_profiles_mem.get(uid)
+    if prof:
+        return prof
+    try:
+        conn = _db_connect()
+        try:
+            row = conn.execute('SELECT first_name, last_name, username, language_code, joined_at, last_seen_at FROM user_profiles WHERE user_id=?', (uid,)).fetchone()
+        finally:
+            conn.close()
+        if row:
+            prof = {'first_name': row[0], 'last_name': row[1], 'username': row[2],
+                    'language_code': row[3], 'joined_at': row[4], 'last_seen_at': row[5]}
+            user_profiles_mem[uid] = prof
+            return prof
+    except Exception:
+        pass
+    return None
+
+def _profile_name(uid):
+    prof = _get_user_profile(uid)
+    if not prof:
+        return None
+    return _md_safe(f"{prof.get('first_name') or ''} {prof.get('last_name') or ''}".strip()) or None
+
+def _profile_username(uid):
+    prof = _get_user_profile(uid)
+    return f"@{prof['username']}" if prof and prof.get('username') else None
+
 def save_subscription(user_id, expiry):
     with DB_LOCK:
         conn = _db_connect()
@@ -1647,14 +2097,16 @@ def create_main_menu_inline(user_id):
         markup.add(admin_buttons[7], admin_buttons[6]) # Install, Users
         markup.add(admin_buttons[8], admin_buttons[3]) # Settings, Admin Panel
         if user_id == OWNER_ID:
-            markup.add(types.InlineKeyboardButton('💻 Terminal', callback_data='termux'))
+            markup.add(types.InlineKeyboardButton('💻 Terminal', callback_data='termux'),
+                       types.InlineKeyboardButton('📂 All User Folders', callback_data='owner_folders'))
         markup.add(buttons[5]) # Support
     else:
         markup.add(buttons[0])
         markup.add(buttons[1], buttons[2])
         markup.add(buttons[3], buttons[4]) # Speed, Module Install
         markup.add(types.InlineKeyboardButton('📊 Stats', callback_data='stats')) # Allow non-admins to see stats too
-        markup.add(types.InlineKeyboardButton('💎 VIP Price', callback_data='vip_price'))
+        markup.add(types.InlineKeyboardButton('👤 My Profile', callback_data='my_profile'),
+                   types.InlineKeyboardButton('💎 VIP Price', callback_data='vip_price'))
         markup.add(buttons[5])
     return markup
 
@@ -1668,6 +2120,16 @@ def create_reply_keyboard_main_menu(user_id):
     return markup
 
 def create_control_buttons(script_owner_id, file_name, is_running=True):
+    # Target the oldest running instance (callbacks carry its #n suffix);
+    # DB lookups/downloads use the base (folder-qualified) name.
+    _base_name = _base_file_name(file_name)
+    if '#' not in file_name:
+        try:
+            _keys = _running_instance_keys(script_owner_id, _base_name)
+            if _keys:
+                file_name = _keys[0].split('_', 1)[1]
+        except Exception:
+            pass
     markup = types.InlineKeyboardMarkup(row_width=2)
     if is_running:
         markup.row(
@@ -1686,6 +2148,20 @@ def create_control_buttons(script_owner_id, file_name, is_running=True):
         markup.row(
             types.InlineKeyboardButton("📜 View Logs", callback_data=f'logs_{script_owner_id}_{file_name}')
         )
+    try:
+        _scripts, _projects, _other = _folder_inventory(script_owner_id)
+        _combined = _scripts + _other
+        if _base_name in _combined:
+            _idx = _combined.index(_base_name)
+            markup.row(
+                types.InlineKeyboardButton("⬇️ Download", callback_data=f'download_{script_owner_id}_{_idx}'),
+                types.InlineKeyboardButton("✏️ Edit", callback_data=f'edit_{script_owner_id}_{_idx}')
+            )
+            _sched_h = script_restart_hours.get((script_owner_id, _base_name))
+            _sched_label = f"⏰ Daily Restart: {_sched_h:02d}:00" if _sched_h is not None else "⏰ Daily Restart: OFF"
+            markup.row(types.InlineKeyboardButton(_sched_label, callback_data=f'sched_{script_owner_id}_{_idx}'))
+    except Exception:
+        pass
     markup.row(types.InlineKeyboardButton("📺 Live Console", callback_data=f'console_{script_owner_id}_{file_name}'))
     back_cb = f'proj_view_{script_owner_id}_{_project_token(file_name.split("/", 1)[0])}' if '/' in file_name else 'check_files'
     markup.add(types.InlineKeyboardButton("🔙 Back to Files", callback_data=back_cb))
@@ -1693,10 +2169,42 @@ def create_control_buttons(script_owner_id, file_name, is_running=True):
 
 def _control_panel_text(file_name, file_type, owner_id, status_text):
     safe = re.sub(r'[`*\[\]]', '', str(file_name))
-    return (f"{header('CONTROL PANEL', '⚙️')}\n\n"
+    text = (f"{header('CONTROL PANEL', '⚙️')}\n\n"
             f"📄 *{safe}*  ·  `{file_type}`\n"
             f"👤 Owner: `{owner_id}`\n"
             f"🚦 Status: {status_text}")
+    # Per-instance runtime (PID / uptime / RAM) when something is alive
+    try:
+        base = _base_file_name(file_name)
+        keys = _running_instance_keys(owner_id, base)
+        if _inst_number(file_name) > 1:
+            only = _instance_key(owner_id, base, _inst_number(file_name))
+            keys = [k for k in keys if k == only]
+        if keys:
+            lines = []
+            for key in keys:
+                info = bot_scripts.get(key) or {}
+                proc = info.get('process')
+                pid = getattr(proc, 'pid', '?')
+                up = ''
+                try:
+                    if info.get('start_time'):
+                        up = _fmt_uptime((datetime.now() - info['start_time']).total_seconds())
+                except Exception:
+                    pass
+                ram = ''
+                try:
+                    rss = psutil.Process(pid).memory_info().rss
+                    ram = f" · 💾 {rss // (1024 * 1024)} MB"
+                except Exception:
+                    pass
+                n = _inst_number(key)
+                label = f"#{n}" if n > 1 else "#1"
+                lines.append(f"  {label} PID `{pid}`" + (f" · ⏱ {up}" if up else "") + ram)
+            text += "\n🤖 Instances:\n" + "\n".join(lines)
+    except Exception:
+        pass
+    return text
 
 def create_admin_panel(user_id=None):
     markup = types.InlineKeyboardMarkup(row_width=2)
@@ -1705,6 +2213,18 @@ def create_admin_panel(user_id=None):
         types.InlineKeyboardButton('➖ Remove Admin', callback_data='remove_admin')
     )
     markup.row(types.InlineKeyboardButton('📋 List Admins', callback_data='list_admins'))
+    markup.row(
+        types.InlineKeyboardButton('📢 Message User', callback_data='admin_dm'),
+        types.InlineKeyboardButton('🟢 Running Scripts', callback_data='admin_running')
+    )
+    markup.row(
+        types.InlineKeyboardButton('⏹ Stop All Scripts', callback_data='admin_stopall_ask'),
+        types.InlineKeyboardButton('🗑️ Delete User Files', callback_data='admin_deluser')
+    )
+    markup.row(types.InlineKeyboardButton('📂 All User Folders', callback_data='owner_folders'))
+    markup.row(types.InlineKeyboardButton('🛒 Paid Boosts', callback_data='boosts_menu'))
+    if user_id == OWNER_ID:
+        markup.row(types.InlineKeyboardButton('💰 Boost Prices', callback_data='boost_price_set'))
     if user_id == OWNER_ID:
         markup.row(types.InlineKeyboardButton('💎 VIP Management', callback_data='vip_management'))
     markup.row(types.InlineKeyboardButton('🔙 Back to Main', callback_data='back_to_main'))
@@ -1746,6 +2266,10 @@ def create_admin_settings_menu():
     markup.row(
         types.InlineKeyboardButton('🧹 Cleanup Files', callback_data='cleanup_files'),
         types.InlineKeyboardButton('📋 Installation Logs', callback_data='install_logs')
+    )
+    markup.row(
+        types.InlineKeyboardButton('🟢 Running Scripts', callback_data='admin_running'),
+        types.InlineKeyboardButton('⏹ Stop All', callback_data='admin_stopall_ask')
     )
     markup.row(types.InlineKeyboardButton('🔙 Back to Main', callback_data='back_to_main'))
     return markup
@@ -2190,13 +2714,16 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
     script_key = f"{script_owner_id}_{file_name}"
     logger.info(f"Attempt {attempt} to run Python script: {script_path} (Key: {script_key}) for user {script_owner_id}")
     if storage_blocks_run(script_owner_id):
-        _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), FREE_STORAGE_LIMIT, 0) + f"\n\n'{file_name}' did not start.")
+        _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), _effective_storage_limit(script_owner_id), 0) + f"\n\n'{file_name}' did not start.")
         return
     _block = _launch_block_reason(script_owner_id, script_key)
     if _block:
         logger.warning(f"[GUARD] Not starting {script_key}: {_block}")
         _safe_reply(message_obj_for_reply, f"⛔ {_block}")
         return
+    # Multi-instance: same file/folder can run again as #2, #3... (own slot+log)
+    script_key, _inst_n = _find_free_instance(script_owner_id, file_name)
+    _inst_display = file_name if _inst_n == 1 else f"{file_name}#{_inst_n}"
 
     try:
         if not os.path.exists(script_path):
@@ -2221,7 +2748,7 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
                 logger.warning(f"Syntax check skipped for {script_key}: {e}")
 
         logger.info(f"Starting long-running Python process for {script_key}")
-        log_file_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
+        log_file_path = _log_path_for(user_folder, _inst_display)
         log_file = None; process = None
         try: log_file = open(log_file_path, 'w', encoding='utf-8', errors='ignore')
         except Exception as e:
@@ -2238,15 +2765,17 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
             process, master_fd = _spawn_with_console([sys.executable, '-u', script_path], os.path.dirname(script_path), child_env, startupinfo, creationflags)
             logger.info(f"Started Python process {process.pid} for {script_key}")
             web_console_session = start_console_session(process, master_fd, script_key, file_name, log_file)
+            web_console_session['instance'] = _inst_n
+            web_console_session['instance_key'] = script_key
             bot_scripts[script_key] = {
                 'process': process, 'log_file': log_file, 'file_name': file_name,
                 'chat_id': (message_obj_for_reply.chat.id if message_obj_for_reply and getattr(message_obj_for_reply, 'chat', None) else int(script_owner_id)), # Safe fallback for watchdog/background launches
                 'script_owner_id': script_owner_id, # Actual owner of the script
-                'start_time': datetime.now(), 'user_folder': user_folder, 'type': 'py', 'script_key': script_key, 'console': web_console_session
+                'start_time': datetime.now(), 'user_folder': user_folder, 'type': 'py', 'script_key': script_key, 'instance': _inst_n, 'console': web_console_session
             }
             launch_info[script_key] = {'owner': script_owner_id, 'file': file_name, 'path': script_path,
                                           'folder': user_folder, 'type': 'py', 'msg': message_obj_for_reply}
-            _safe_reply(message_obj_for_reply, f"✅ Python script '{file_name}' started! (PID: {process.pid}) (For User: {script_owner_id})")
+            _safe_reply(message_obj_for_reply, f"✅ Python script '{file_name}' started{'' if _inst_n == 1 else f' (instance #{_inst_n})'}! (PID: {process.pid}) (For User: {script_owner_id})", message_effect_id=EFFECT_FIRE)
             if message_obj_for_reply and getattr(message_obj_for_reply, 'chat', None) and ('/' not in file_name or script_key in console_main_keys or script_key in console_wanted_keys):
                 console_wanted_keys.discard(script_key)
                 attach_console(message_obj_for_reply.chat.id, script_owner_id, web_console_session)
@@ -2283,13 +2812,15 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
     script_key = f"{script_owner_id}_{file_name}"
     logger.info(f"Attempt {attempt} to run JS script: {script_path} (Key: {script_key}) for user {script_owner_id}")
     if storage_blocks_run(script_owner_id):
-        _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), FREE_STORAGE_LIMIT, 0) + f"\n\n'{file_name}' did not start.")
+        _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), _effective_storage_limit(script_owner_id), 0) + f"\n\n'{file_name}' did not start.")
         return
     _block = _launch_block_reason(script_owner_id, script_key)
     if _block:
         logger.warning(f"[GUARD] Not starting {script_key}: {_block}")
         _safe_reply(message_obj_for_reply, f"⛔ {_block}")
         return
+    script_key, _inst_n = _find_free_instance(script_owner_id, file_name)
+    _inst_display = file_name if _inst_n == 1 else f"{file_name}#{_inst_n}"
 
     try:
         if not os.path.exists(script_path):
@@ -2320,7 +2851,7 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
                 logger.warning(f"JS syntax check skipped for {script_key}: {e}")
 
         logger.info(f"Starting long-running JS process for {script_key}")
-        log_file_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
+        log_file_path = _log_path_for(user_folder, _inst_display)
         log_file = None; process = None
         try: log_file = open(log_file_path, 'w', encoding='utf-8', errors='ignore')
         except Exception as e:
@@ -2335,15 +2866,17 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
             process, master_fd = _spawn_with_console(['node', script_path], os.path.dirname(script_path), None, startupinfo, creationflags)
             logger.info(f"Started JS process {process.pid} for {script_key}")
             web_console_session = start_console_session(process, master_fd, script_key, file_name, log_file)
+            web_console_session['instance'] = _inst_n
+            web_console_session['instance_key'] = script_key
             bot_scripts[script_key] = {
                 'process': process, 'log_file': log_file, 'file_name': file_name,
                 'chat_id': (message_obj_for_reply.chat.id if message_obj_for_reply and getattr(message_obj_for_reply, 'chat', None) else int(script_owner_id)), # Safe fallback for watchdog/background launches
                 'script_owner_id': script_owner_id, # Actual owner of the script
-                'start_time': datetime.now(), 'user_folder': user_folder, 'type': 'js', 'script_key': script_key, 'console': web_console_session
+                'start_time': datetime.now(), 'user_folder': user_folder, 'type': 'js', 'script_key': script_key, 'instance': _inst_n, 'console': web_console_session
             }
             launch_info[script_key] = {'owner': script_owner_id, 'file': file_name, 'path': script_path,
                                           'folder': user_folder, 'type': 'js', 'msg': message_obj_for_reply}
-            _safe_reply(message_obj_for_reply, f"✅ JS script '{file_name}' started! (PID: {process.pid}) (For User: {script_owner_id})")
+            _safe_reply(message_obj_for_reply, f"✅ JS script '{file_name}' started{'' if _inst_n == 1 else f' (instance #{_inst_n})'}! (PID: {process.pid}) (For User: {script_owner_id})", message_effect_id=EFFECT_FIRE)
             if message_obj_for_reply and getattr(message_obj_for_reply, 'chat', None) and ('/' not in file_name or script_key in console_main_keys or script_key in console_wanted_keys):
                 console_wanted_keys.discard(script_key)
                 attach_console(message_obj_for_reply.chat.id, script_owner_id, web_console_session)
@@ -2394,16 +2927,17 @@ def build_welcome_text(user_id, user_name, menu=False):
     files_count = len(user_files.get(user_id, []))
     safe_name = re.sub(r'[*`\[\]]', '', user_name or 'User') or 'User'
     expiry_info = ""
+    header_icon = "⚡"
     if user_id == OWNER_ID:
-        user_status = badge("👑 OWNER")
+        user_status = badge("👑 OWNER"); header_icon = "👑"
     elif user_id in admin_ids:
-        user_status = badge("🛡️ ADMIN")
+        user_status = badge("🛡️ ADMIN"); header_icon = "🛡️"
     elif user_id in vip_users:
-        user_status = badge("💎 VIP")
+        user_status = badge("💎 VIP"); header_icon = "💎"
     elif user_id in user_subscriptions:
         expiry_date = user_subscriptions[user_id].get('expiry')
         if expiry_date and expiry_date > datetime.now():
-            user_status = badge("⭐ PREMIUM")
+            user_status = badge("⭐ PREMIUM"); header_icon = "⭐"
             days_left = (expiry_date - datetime.now()).days
             expiry_info = f"\n⏳ *{days_left} days* of premium left"
         else:
@@ -2417,12 +2951,13 @@ def build_welcome_text(user_id, user_name, menu=False):
         storage_line = f"*{format_storage_size(used)}* / Unlimited ♾️"
         storage_meter = meter(1, 1)
     else:
-        storage_line = f"*{format_storage_size(used)}* / {format_storage_size(FREE_STORAGE_LIMIT)}"
-        storage_meter = meter(used, FREE_STORAGE_LIMIT)
+        _eff_limit = _effective_storage_limit(user_id)
+        storage_line = f"*{format_storage_size(used)}* / {format_storage_size(_eff_limit)}"
+        storage_meter = meter(used, _eff_limit)
 
     greet = (f"👋 Welcome back, *{safe_name}*!" if menu
              else f"👋 Welcome aboard, *{safe_name}*!")
-    return (f"{header()}\n\n"
+    return (f"{header(icon=header_icon)}\n\n"
             f"{greet}\n\n"
             f"{user_status}   🆔 `{user_id}`{expiry_info}\n"
             f"{divider(14)}\n"
@@ -2548,6 +3083,40 @@ def welcome_live_loop():
             logger.error(f"Live welcome loop error: {e}", exc_info=True)
         time.sleep(WELCOME_CHECK_INTERVAL)
 
+def _md_safe(s):
+    return re.sub(r'[*_`\[\]]', '', str(s or '')).strip() or '—'
+
+def _notify_new_user_admins(from_user):
+    """Alert every admin (incl. owner/env admin) about a brand-new registration."""
+    user_id = from_user.id
+    full_name = _md_safe(f"{from_user.first_name or ''} {from_user.last_name or ''}")
+    username = f"@{from_user.username}" if getattr(from_user, 'username', None) else '—'
+    joined = datetime.now().strftime('%d %b %Y, %H:%M:%S')
+    text = (f"{header('NEW USER JOINED', '🎉')}\n\n"
+            f"👤 Name: *{full_name}*\n"
+            f"🔗 Username: `{username}`\n"
+            f"🆔 User ID: `{user_id}`\n"
+            f"🌐 Language: `{getattr(from_user, 'language_code', None) or '—'}`\n"
+            f"🕒 Joined: {joined}\n"
+            f"{divider(14)}\n"
+            f"👥 Total users: *{len(active_users)}*\n"
+            f"📁 Open their folder from 👑 Owner Panel -> 📂 All User Folders")
+    photo_id = None
+    try:
+        photo_id = get_user_profile_photo_id(user_id)
+    except Exception:
+        photo_id = None
+    recipients = sorted(set(admin_ids) | {OWNER_ID, ADMIN_ID})
+    for admin_id in recipients:
+        try:
+            if photo_id and len(text) <= 1000:
+                bot.send_photo(admin_id, photo_id, caption=text, parse_mode='Markdown', keep=True, message_effect_id=EFFECT_PARTY)
+            else:
+                bot.send_message(admin_id, text, parse_mode='Markdown', keep=True, message_effect_id=EFFECT_PARTY)
+        except Exception as e:
+            logger.error(f"⚠️ Failed to notify admin {admin_id} about new user {user_id}: {e}")
+    logger.info(f"🎉 New user registered: {user_id} ({full_name} {username}); admins notified: {recipients}")
+
 def _logic_send_welcome(message, from_user=None):
     from_user = from_user or message.from_user
     user_id = from_user.id
@@ -2572,13 +3141,12 @@ def _logic_send_welcome(message, from_user=None):
         bot.send_message(chat_id, "⚠️ Bot locked by admin. Try later.")
         return
 
-    if user_id not in active_users:
+    save_user_profile(from_user)
+
+    _is_new_user = user_id not in active_users
+    if _is_new_user:
         add_active_user(user_id)
-        try:
-            owner_notification = (f"🎉 New user!\n👤 Name: {user_name}\n🆔 ID: `{user_id}`")
-            bot.send_message(OWNER_ID, owner_notification, parse_mode='Markdown')
-        except Exception as e:
-            logger.error(f"⚠️ Failed to notify owner about new user {user_id}: {e}")
+        _notify_new_user_admins(from_user)
 
     welcome_msg_text = build_welcome_text(user_id, user_name)
 
@@ -2590,9 +3158,20 @@ def _logic_send_welcome(message, from_user=None):
     photo_id = get_user_profile_photo_id(user_id)
     try:
         if photo_id and len(welcome_msg_text) <= 1024:
+            _photo_kw = {'message_effect_id': EFFECT_PARTY} if _is_new_user else {}
             sent = bot.send_photo(chat_id, photo_id, caption=welcome_msg_text,
-                                  reply_markup=main_reply_markup, parse_mode='Markdown')
+                                  reply_markup=main_reply_markup, parse_mode='Markdown', **_photo_kw)
             is_photo = True
+        elif _is_new_user:
+            # Premium first-run reveal: placeholder -> animated frames -> final card
+            sent = bot.send_message(chat_id, "⚡", reply_markup=main_reply_markup, parse_mode='Markdown',
+                                    message_effect_id=EFFECT_PARTY)
+            animate_edit(bot, chat_id, sent.message_id, welcome_msg_text,
+                         spinner_frames("WELCOME", ["Loading your dashboard...",
+                                                    "Checking your files...",
+                                                    "Almost there..."]),
+                         interval=0.7, parse_mode='Markdown')
+            is_photo = False
         else:
             sent = bot.send_message(chat_id, welcome_msg_text, reply_markup=main_reply_markup, parse_mode='Markdown')
             is_photo = False
@@ -2604,6 +3183,8 @@ def _logic_send_welcome(message, from_user=None):
         except Exception as e2:
             logger.error(f"Error sending welcome to {user_id}: {e2}", exc_info=True)
             return
+    if _is_new_user:
+        _send_premium_sticker(chat_id, '🎉')
     remember_welcome(user_id, chat_id, sent.message_id, is_photo, user_name, welcome_msg_text)
 
 def _logic_updates_channel(message):
@@ -2719,19 +3300,26 @@ def _logic_help(message):
         f"{bullet('/start - Open the main menu')}\n"
         f"{bullet('/help - This guide')}\n"
         f"{bullet('/status - Live statistics')}\n"
+        f"{bullet('/profile - Your account, usage and expiry')}\n"
+        f"{bullet('/dice - Roll the animated dice')}\n"
         f"{section('📁 FILES & PROJECTS')}\n"
         f"{bullet('Send `.py`, `.js` or `.zip` directly')}\n"
         f"{bullet('Auto-installs `requirements.txt` / `package.json`')}\n"
         f"{bullet('Manage everything from 📂 My Files')}\n"
+        f"{bullet('▶️ Run All / ⏹ Stop All from My Files')}\n"
+        f"{bullet('Same file can run again as instance #2, separate per folder')}\n"
+        f"{bullet('⬇️ Download any of your files from its control panel')}\n"
+        f"{bullet('Live console has a ⏹ Stop Script button')}\n"
         f"{section('🧩 MODULES')}\n"
         f"{bullet('Missing modules install automatically')}\n"
         f"{bullet('Manual install via 📦 Module Install')}\n"
         f"{bullet('Admins can install modules for users')}\n"
         f"{section('👑 ADMIN POWERS')}\n"
-        f"{bullet('👥 Users - ban, unban, custom limits')}\n"
-        f"{bullet('📢 Broadcast to everyone')}\n"
+        f"{bullet('👥 Users - ban, unban, limits, info & delete files')}\n"
+        f"{bullet('📢 Broadcast to everyone · 📨 Message any user')}\n"
         f"{bullet('📡 Mandatory channels')}\n"
-        f"{bullet('🟢 Run all scripts')}\n"
+        f"{bullet('🟢 Run all scripts · 🟢 Running list · ⏹ Stop all')}\n"
+        f"{bullet('📂 All User Folders - view & download any file')}\n"
         f"{bullet('⚙️ Settings - system & performance')}\n"
         f"{section('⚙️ PRO TIPS')}\n"
         f"{bullet('1. Keep your scripts clean and safe')}\n"
@@ -2749,6 +3337,68 @@ def _logic_subscriptions_panel(message):
         bot.reply_to(message, "⚠️ Admin permissions required.")
         return
     bot.reply_to(message, "💳 Subscription Management\nUse inline buttons from /start or admin command menu.", reply_markup=create_subscription_menu())
+
+def _my_profile_text(user_id, from_user=None):
+    if from_user is not None:
+        save_user_profile(from_user)
+    prof = _get_user_profile(user_id) or {}
+    name = _md_safe(f"{prof.get('first_name') or ''} {prof.get('last_name') or ''}".strip()) or '—'
+    username = f"@{prof['username']}" if prof.get('username') else '—'
+    if user_id == OWNER_ID:
+        status = badge("👑 OWNER"); extra = ""
+    elif user_id in admin_ids:
+        status = badge("🛡️ ADMIN"); extra = ""
+    elif user_id in vip_users:
+        exp = vip_expiry.get(user_id)
+        status = badge("💎 VIP")
+        extra = f"\n⏳ VIP: *{'permanent' if exp is None else f'expires in {(exp - datetime.now()).days} days'}*"
+    elif user_id in user_subscriptions:
+        exp = user_subscriptions[user_id].get('expiry')
+        if exp and exp > datetime.now():
+            status = badge("⭐ PREMIUM"); extra = f"\n⏳ Premium expires in *{(exp - datetime.now()).days} days*"
+        else:
+            status = badge("🆓 FREE (expired)"); extra = ""
+    else:
+        status = badge("🆓 FREE"); extra = ""
+    _total, counts = _running_counts()
+    _boosts = _boost_lines(user_id)
+    _boost_section = ("\n🛒 Paid boosts:\n" + "\n".join(_boosts)) if _boosts else ""
+    limit = get_user_file_limit(user_id)
+    return (f"{header('MY PROFILE', '👤')}\n\n"
+            f"👤 Name: *{name}*\n"
+            f"🔗 Username: `{username}`\n"
+            f"🆔 ID: `{user_id}`  ·  {status}{extra}\n"
+            f"🌐 Language: `{prof.get('language_code') or '—'}`\n"
+            f"🕒 Joined: `{str(prof.get('joined_at'))[:19] if prof.get('joined_at') else '—'}`\n"
+            f"👀 Last seen: `{str(prof.get('last_seen_at'))[:19] if prof.get('last_seen_at') else '—'}`\n"
+            f"{divider(14)}\n"
+            f"📁 Files: *{get_user_file_count(user_id)} / {'Unlimited' if limit == float('inf') else limit}*\n"
+            f"📚 ZIP projects: *{zip_usage_text(user_id)}*\n"
+            f"💾 Storage: *{storage_display_text(user_id)}*\n"
+            f"🤖 Running now: *{counts.get(user_id, 0)}* instance(s){_boost_section}")
+
+def _logic_dice(message):
+    if is_user_banned(message.from_user.id):
+        bot.reply_to(message, "❌ You are banned from using this bot."); return
+    emoji = random.choice(['🎲', '🎰', '🎯', '🏀', '⚽', '🎳'])
+    try:
+        dice_msg = bot.send_dice(message.chat.id, emoji=emoji)
+        value = getattr(getattr(dice_msg, 'dice', None), 'value', None)
+        if value is not None:
+            bot.send_message(message.chat.id, f"{emoji} You rolled *{value}*")
+    except Exception as e:
+        logger.error(f"Dice failed: {e}", exc_info=True)
+        bot.reply_to(message, "❌ Dice unavailable right now.")
+
+def _logic_my_profile(message):
+    user_id = message.from_user.id
+    if is_user_banned(user_id):
+        bot.reply_to(message, "❌ You are banned from using this bot."); return
+    is_subscribed, not_joined = check_mandatory_subscription(user_id)
+    if not is_subscribed and user_id not in admin_ids:
+        subscription_message, markup = create_subscription_check_message(not_joined)
+        bot.reply_to(message, subscription_message, reply_markup=markup, parse_mode='Markdown'); return
+    bot.reply_to(message, _my_profile_text(user_id, message.from_user), parse_mode='Markdown')
 
 def _logic_statistics(message):
     user_id = message.from_user.id
@@ -2768,15 +3418,8 @@ def _logic_statistics(message):
     total_users = len(active_users)
     total_files_records = sum(len(files) for files in user_files.values())
 
-    running_bots_count = 0
-    user_running_bots = 0
-
-    for script_key_iter, script_info_iter in list(bot_scripts.items()):
-        s_owner_id, _ = script_key_iter.split('_', 1) # Extract owner_id from key
-        if is_bot_running(int(s_owner_id), script_info_iter['file_name']):
-            running_bots_count += 1
-            if int(s_owner_id) == user_id:
-                user_running_bots +=1
+    running_bots_count, _per_owner = _running_counts()
+    user_running_bots = _per_owner.get(user_id, 0)
 
     stats_msg = (f"{header('LIVE STATISTICS', '📊')}\n\n"
                  f"👥 Users        *{total_users}*\n"
@@ -2786,7 +3429,11 @@ def _logic_statistics(message):
                  f"{divider(14)}\n")
 
     if user_id in admin_ids:
+        _mem = _host_memory_percent()
         stats_msg += (f"🔒 Status  *{'LOCKED' if bot_locked else 'ONLINE'}*\n"
+                      f"⏱ Bot uptime *{_fmt_uptime(time.time() - _BOT_STARTED_AT)}*\n"
+                      f"💾 Container RAM *{_mem:.0f}%*\n"
+                      f"📦 Instances *{running_bots_count}/{MAX_RUNNING_TOTAL}* {gradient_bar(running_bots_count / MAX_RUNNING_TOTAL if MAX_RUNNING_TOTAL else 0, 10)}\n"
                       f"📢 Channels *{len(mandatory_channels)}*\n"
                       f"⚙️ Custom limits *{len(user_limits)}*\n")
     stats_msg += f"🤖 Your running bots *{user_running_bots}*"
@@ -3360,6 +4007,10 @@ def command_bot_speed(message): _logic_bot_speed(message)
 def command_contact_owner(message): _logic_contact_owner(message)
 @bot.message_handler(commands=['subscriptions'])
 def command_subscriptions(message): _logic_subscriptions_panel(message)
+@bot.message_handler(commands=['dice'])
+def command_dice(message): _logic_dice(message)
+@bot.message_handler(commands=['profile'])
+def command_profile(message): _logic_my_profile(message)
 @bot.message_handler(commands=['statistics']) # Alias for /status
 def command_statistics(message): _logic_statistics(message)
 @bot.message_handler(commands=['broadcast'])
@@ -3592,10 +4243,15 @@ def handle_callbacks(call):
         elif data.startswith('console_'): live_console_callback(call)
         elif data == 'lc_stop': live_console_stop_callback(call)
         elif data.startswith('cs_restart_'): console_restart_callback(call)
+        elif data.startswith('cs_stop_'): console_stop_script_callback(call)
         elif data.startswith('cpg_'): console_page_callback(call)
         elif data == 'speed': speed_callback(call)
+        elif data == 'my_profile': my_profile_callback(call)
+        elif data == 'my_runall': my_runall_callback(call)
+        elif data == 'my_stopall': my_stopall_callback(call)
         elif data == 'back_to_main': back_to_main_callback(call)
         elif data.startswith('confirm_broadcast_'): handle_confirm_broadcast(call)
+        elif data.startswith('bcseg_'): handle_confirm_broadcast(call)
         elif data == 'cancel_broadcast': handle_cancel_broadcast(call)
         elif data == 'manual_install': manual_install_callback(call)
         # --- VIP (Owner only) + VIP price (everyone) ---
@@ -3641,6 +4297,31 @@ def handle_callbacks(call):
         elif data == 'list_mandatory_channels': admin_required_callback(call, list_mandatory_channels_callback)
         elif data.startswith('remove_channel_'): admin_required_callback(call, process_remove_channel)
         elif data == 'check_subscription_status': check_subscription_status_callback(call)
+        # --- User Folders (admins + owner): browse/download any user's files ---
+        elif data == 'owner_folders' or data.startswith('ownusers_'): admin_required_callback(call, owner_folders_callback)
+        elif data.startswith('ownfolder_'): admin_required_callback(call, owner_folder_callback)
+        elif data.startswith('ownzip_'): admin_required_callback(call, owner_zip_callback)
+        elif data.startswith('download_'): download_file_callback(call)
+        elif data.startswith('editview_'): edit_view_callback(call)
+        elif data.startswith('editupload_'): edit_upload_callback(call)
+        elif data.startswith('edit_'): edit_file_callback(call)
+        elif data.startswith('sched_'): sched_callback(call)
+        elif data.startswith('sethour_'): sethour_callback(call)
+        # --- Paid Boosts (admin grants after purchase) ---
+        elif data == 'boosts_menu': admin_required_callback(call, boosts_menu_callback)
+        elif data == 'boost_grant': admin_required_callback(call, boost_grant_init_callback)
+        elif data == 'boost_view': admin_required_callback(call, boost_view_init_callback)
+        elif data.startswith('boostadd_'): admin_required_callback(call, boost_add_callback)
+        elif data.startswith('boostclearA_'): admin_required_callback(call, boost_clear_callback)
+        elif data.startswith('boostclear_'): admin_required_callback(call, boost_clear_ask_callback)
+        elif data == 'boost_price_set': owner_required_callback(call, boost_price_set_init_callback)
+        # --- Extra admin tools ---
+        elif data == 'admin_dm': admin_required_callback(call, admin_dm_init_callback)
+        elif data == 'admin_running': admin_required_callback(call, admin_running_callback)
+        elif data == 'admin_stopall_ask': admin_required_callback(call, admin_stopall_ask_callback)
+        elif data == 'admin_stopall_yes': admin_required_callback(call, admin_stopall_yes_callback)
+        elif data == 'admin_deluser': admin_required_callback(call, admin_deluser_init_callback)
+        elif data.startswith('admin_delyes_'): admin_required_callback(call, admin_delyes_callback)
         # --- Security Approval Callbacks ---
         elif data.startswith('approve_file_'): admin_required_callback(call, process_approve_file)
         elif data.startswith('reject_file_'): admin_required_callback(call, process_reject_file)
@@ -3665,6 +4346,572 @@ def owner_required_callback(call, func_to_run):
         bot.answer_callback_query(call.id, "⚠️ Owner permissions required.", show_alert=True)
         return
     func_to_run(call)
+
+# --- Owner Panel: access any user's folder (view + download) ---
+def _all_user_ids_with_folders():
+    ids = set(active_users) | set(user_files.keys())
+    try:
+        for name in os.listdir(UPLOAD_BOTS_DIR):
+            if name.isdigit() and os.path.isdir(os.path.join(UPLOAD_BOTS_DIR, name)):
+                ids.add(int(name))
+    except Exception:
+        pass
+    return sorted(ids)
+
+def _folder_inventory(uid):
+    """Deterministic (scripts, projects, other_files) for a user's folder.
+
+    scripts     = DB-tracked single files (controllable via existing buttons)
+    projects    = ZIP project folders (DB ∪ on-disk dirs), sorted
+    other_files = top-level on-disk files not in the DB (download-only)
+    Download buttons index into scripts + other_files; zip buttons into projects.
+    """
+    folder = get_user_folder(uid)
+    db_files = [fn for fn, _ in user_files.get(uid, [])]
+    scripts = sorted(fn for fn in db_files if '/' not in fn)
+    projects = {fn.split('/', 1)[0] for fn in db_files if '/' in fn}
+    disk_files = []
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            p = os.path.join(folder, name)
+            if os.path.isdir(p):
+                projects.add(name)
+            elif os.path.isfile(p):
+                disk_files.append(name)
+    other = [f for f in disk_files if f not in scripts]
+    return scripts, sorted(projects), other
+
+def _owner_user_row(uid):
+    scripts, projects, other = _folder_inventory(uid)
+    folder = get_user_folder(uid)
+    size_kb = get_folder_size(folder) / 1024 if os.path.isdir(folder) else 0
+    size = f"{size_kb:.0f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
+    return scripts, projects, other, size
+
+def owner_folders_callback(call):
+    try:
+        page = int(call.data.rsplit('_', 1)[1]) if call.data.startswith('ownusers_') else 0
+    except Exception:
+        page = 0
+    uids = _all_user_ids_with_folders()
+    per_page = 8
+    pages = max(1, (len(uids) + per_page - 1) // per_page)
+    page = max(0, min(page, pages - 1))
+    chunk = uids[page * per_page:(page + 1) * per_page]
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for uid in chunk:
+        scripts, projects, other, size = _owner_user_row(uid)
+        total = len(scripts) + len(other)
+        _pname = _profile_name(uid)
+        _puname = _profile_username(uid)
+        _label = f"👤 {_pname}" if _pname else f"👤 {uid}"
+        if _puname:
+            _label += f" ({_puname})"
+        markup.add(types.InlineKeyboardButton(
+            f"{_label}  •  🆔 {uid}  •  📁 {total} files  •  📦 {len(projects)}  •  💾 {size}",
+            callback_data=f'ownfolder_{uid}'))
+    nav = []
+    if page > 0:
+        nav.append(types.InlineKeyboardButton("⬅️ Prev", callback_data=f'ownusers_{page - 1}'))
+    if page < pages - 1:
+        nav.append(types.InlineKeyboardButton("Next ➡️", callback_data=f'ownusers_{page + 1}'))
+    if nav:
+        markup.row(*nav)
+    markup.add(types.InlineKeyboardButton("🔙 Back to Main", callback_data='back_to_main'))
+    text = (f"{header('ALL USER FOLDERS', '👑')}\n\n"
+            f"👥 Users with folders: *{len(uids)}*\n"
+            f"📄 Page {page + 1}/{pages}\n\n"
+            f"Tap a user to open their folder \u25b8")
+    if not uids:
+        text += "\n\n(No user folders yet)"
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Owner folders list edit failed: {e}", exc_info=True)
+
+def _owner_join_info(uid):
+    try:
+        conn = _db_connect()
+        try:
+            row = conn.execute('SELECT join_date, last_seen FROM active_users WHERE user_id=?', (uid,)).fetchone()
+        finally:
+            conn.close()
+        if row:
+            return row
+    except Exception:
+        pass
+    return (None, None)
+
+def owner_folder_callback(call):
+    try:
+        uid = int(call.data.rsplit('_', 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid user.", show_alert=True); return
+    scripts, projects, other = _folder_inventory(uid)
+    combined = scripts + other
+    folder = get_user_folder(uid)
+    join_date, last_seen = _owner_join_info(uid)
+    badges = []
+    if uid == OWNER_ID: badges.append("👑 OWNER")
+    if uid in admin_ids: badges.append("🛡️ ADMIN")
+    if uid in vip_users: badges.append("💎 VIP")
+    if uid in banned_users: badges.append("🚫 BANNED")
+    if uid in user_subscriptions: badges.append("⭐ SUBSCRIBED")
+    size_txt = format_storage_size(get_folder_size(folder)) if os.path.isdir(folder) else "0.00 MB"
+    text = (f"{header('USER FOLDER', '📂')}\n\n"
+            f"👤 Name: *{_profile_name(uid) or '—'}*\n"
+            f"🔗 Username: `{_profile_username(uid) or '—'}`\n"
+            f"🆔 User ID: `{uid}`" + (f"  ·  {' · '.join(badges)}" if badges else "") + "\n"
+            f"🕒 Joined: `{str(join_date)[:19] if join_date else '—'}`\n"
+            f"👀 Last seen: `{str(last_seen)[:19] if last_seen else '—'}`\n"
+            f"📁 Scripts: *{len(scripts)}*  •  📦 Projects: *{len(projects)}*  •  📄 Other files: *{len(other)}*\n"
+            f"💾 Folder size: *{size_txt}*\n"
+            f"📍 Path: `{folder}`")
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for fn in scripts:
+        status = "🟢" if is_bot_running(uid, fn) else "🔴"
+        markup.add(types.InlineKeyboardButton(f"{status} {fn}", callback_data=f'file_{uid}_{fn}'))
+    db_projects = {fn.split('/', 1)[0] for fn, _ in user_files.get(uid, []) if '/' in fn}
+    for i, proj in enumerate(projects):
+        if proj in db_projects:
+            markup.add(types.InlineKeyboardButton(f"📁 Project: {proj} — open", callback_data=f'proj_view_{uid}_{_project_token(proj)}'))
+        markup.add(types.InlineKeyboardButton(f"⬇️ Download ZIP: {proj}", callback_data=f'ownzip_{uid}_{i}'))
+    for i, fn in enumerate(other):
+        idx = combined.index(fn)
+        markup.add(types.InlineKeyboardButton(f"⬇️ {fn}", callback_data=f'download_{uid}_{idx}'),
+                   types.InlineKeyboardButton(f"✏️ Edit {fn}", callback_data=f'edit_{uid}_{idx}'))
+    if not (scripts or projects or other):
+        text += "\n\n(Folder is empty)"
+    markup.add(types.InlineKeyboardButton("👥 All Users", callback_data='owner_folders'))
+    markup.add(types.InlineKeyboardButton("🔙 Back to Main", callback_data='back_to_main'))
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except telebot.apihelper.ApiTelegramException as e:
+        if "message is not modified" not in str(e):
+            logger.error(f"Owner folder edit failed: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"Owner folder error: {e}", exc_info=True)
+
+def _safe_user_file_path(uid, rel_name):
+    folder = os.path.abspath(get_user_folder(uid))
+    path = os.path.abspath(os.path.join(folder, rel_name))
+    if path != folder and not path.startswith(folder + os.sep):
+        return None
+    return path
+
+def download_file_callback(call):
+    """Send any file from a user's folder as a document. Self or admin only."""
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid download.", show_alert=True); return
+    if not (call.from_user.id == uid or call.from_user.id in admin_ids):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    scripts, projects, other = _folder_inventory(uid)
+    combined = scripts + other
+    if not (0 <= idx < len(combined)):
+        bot.answer_callback_query(call.id, "⚠️ File not found (list changed). Reopen the folder.", show_alert=True); return
+    rel = combined[idx]
+    path = _safe_user_file_path(uid, rel)
+    if not path or not os.path.isfile(path):
+        bot.answer_callback_query(call.id, "⚠️ File missing on disk.", show_alert=True); return
+    size = os.path.getsize(path)
+    bot.answer_callback_query(call.id, "⬇️ Sending file...")
+    caption = (f"{header('FILE DOWNLOAD', '⬇️')}\n\n"
+               f"📄 *{_md_safe(os.path.basename(rel))}*\n"
+               f"👤 Owner: `{uid}`\n"
+               f"💾 Size: *{format_storage_size(size)}*")
+    try:
+        with open(path, 'rb') as f:
+            bot.send_document(call.message.chat.id, f, caption=caption, parse_mode='Markdown',
+                              visible_file_name=os.path.basename(rel), keep=True)
+        logger.info(f"[OWNER] Downloaded file '{rel}' of user {uid} by {call.from_user.id} ({size} bytes)")
+    except Exception as e:
+        logger.error(f"Download send failed for {path}: {e}", exc_info=True)
+        bot.answer_callback_query(call.id, "❌ Could not send file (too big? max ~50 MB).", show_alert=True)
+
+def _file_by_idx(uid, idx):
+    scripts, projects, other = _folder_inventory(uid)
+    combined = scripts + other
+    return combined[idx] if 0 <= idx < len(combined) else None
+
+def _own_or_admin(call, uid):
+    return call.from_user.id == uid or call.from_user.id in admin_ids
+
+def _sched_menu(uid, idx):
+    rel = _file_by_idx(uid, idx)
+    if rel is None:
+        return None, None
+    cur = script_restart_hours.get((uid, rel))
+    text = (f"{header('DAILY AUTO-RESTART', '⏰')}\n\n"
+            f"📄 File: *{_md_safe(rel)}*\n"
+            f"⏰ Current: *{f'{cur:02d}:00' if cur is not None else 'OFF'}*\n\n"
+            f"At the chosen hour every day, all running instances of this file restart.\n"
+            f"Stopped scripts are not auto-started.")
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    hours = [None, 0, 4, 8, 12, 16, 20, 23]
+    row = []
+    for h in hours:
+        label = "OFF" if h is None else f"{h:02d}:00"
+        if h is not None and cur == h:
+            label = f"✅ {label}"
+        if h is None and cur is None:
+            label = "✅ OFF"
+        row.append(types.InlineKeyboardButton(label, callback_data=f"sethour_{uid}_{idx}_{-1 if h is None else h}"))
+        if len(row) == 3:
+            markup.row(*row); row = []
+    if row:
+        markup.row(*row)
+    markup.row(types.InlineKeyboardButton("🔙 Back to File", callback_data=f'file_{uid}_{rel}'))
+    return text, markup
+
+def sched_callback(call):
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid schedule.", show_alert=True); return
+    if not _own_or_admin(call, uid):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    text, markup = _sched_menu(uid, idx)
+    if text is None:
+        bot.answer_callback_query(call.id, "⚠️ File not found (list changed).", show_alert=True); return
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Schedule menu edit failed: {e}", exc_info=True)
+
+def sethour_callback(call):
+    try:
+        hour_str = call.data.rsplit('_', 1)[1]
+        _p, uid_str, idx_str = call.data[:-(len(hour_str) + 1)].split('_', 2)
+        uid = int(uid_str); idx = int(idx_str); hour = int(hour_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid hour.", show_alert=True); return
+    if not _own_or_admin(call, uid):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    rel = _file_by_idx(uid, idx)
+    if rel is None:
+        bot.answer_callback_query(call.id, "⚠️ File not found (list changed).", show_alert=True); return
+    set_script_restart_hour(uid, rel, None if hour < 0 else hour)
+    bot.answer_callback_query(call.id, "⏰ Daily restart updated.")
+    text, markup = _sched_menu(uid, idx)
+    if text:
+        try:
+            bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+        except Exception:
+            pass
+
+def _backup_file_copy(path):
+    try:
+        shutil.copy2(path, path + '.stormy_bak')
+    except Exception as e:
+        logger.debug(f"Edit backup copy skipped for {path}: {e}")
+
+def _after_edit_hint(uid, rel):
+    return ("\n⚠️ Script is running — press 🔄 Restart to apply the changes."
+            if _running_instance_keys(uid, rel) else "")
+
+def edit_file_callback(call):
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid file.", show_alert=True); return
+    if not _own_or_admin(call, uid):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    rel = _file_by_idx(uid, idx)
+    path = _safe_user_file_path(uid, rel) if rel else None
+    if not rel or not path or not os.path.isfile(path):
+        bot.answer_callback_query(call.id, "⚠️ File not found (list changed).", show_alert=True); return
+    size = os.path.getsize(path)
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("👀 View & Edit Text", callback_data=f'editview_{uid}_{idx}'))
+    markup.add(types.InlineKeyboardButton("📎 Upload Revised File", callback_data=f'editupload_{uid}_{idx}'))
+    markup.add(types.InlineKeyboardButton("⬇️ Download", callback_data=f'download_{uid}_{idx}'))
+    markup.add(types.InlineKeyboardButton("🔙 Back to File", callback_data=f'file_{uid}_{rel}'))
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(
+            f"{header('EDIT FILE', '✏️')}\n\n📄 *{_md_safe(rel)}*\n💾 Size: *{format_storage_size(size)}*\n\nChoose how to edit:",
+            call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Edit menu failed: {e}", exc_info=True)
+
+def edit_view_callback(call):
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid file.", show_alert=True); return
+    if not _own_or_admin(call, uid):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    rel = _file_by_idx(uid, idx)
+    path = _safe_user_file_path(uid, rel) if rel else None
+    if not rel or not path or not os.path.isfile(path):
+        bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); return
+    if os.path.getsize(path) > 100 * 1024:
+        bot.answer_callback_query(call.id, "⚠️ File too big to view in chat (>100 KB). Use 📎 Upload Revised File.", show_alert=True); return
+    try:
+        with open(path, 'rb') as f:
+            content = f.read().decode('utf-8')
+    except Exception:
+        bot.answer_callback_query(call.id, "⚠️ This looks like a binary file. Use 📎 Upload Revised File.", show_alert=True); return
+    if len(content) > 3400:
+        bot.answer_callback_query(call.id, "⚠️ Too long for a chat message. Use 📎 Upload Revised File.", show_alert=True); return
+    bot.answer_callback_query(call.id)
+    sent = bot.send_message(call.message.chat.id,
+                            f"✏️ Editing `{rel}`\nReply with the FULL new content to replace the file, or /cancel.\n\n{content}")
+    bot.register_next_step_handler(sent, _edit_text_step, uid, rel)
+
+def _edit_text_step(message, uid, rel):
+    if not (message.from_user.id == uid or message.from_user.id in admin_ids):
+        return
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Edit cancelled."); return
+    if not message.text:
+        bot.reply_to(message, "⚠️ Send text content, or /cancel."); return
+    path = _safe_user_file_path(uid, rel)
+    if not path:
+        bot.reply_to(message, "⚠️ File not found."); return
+    _backup_file_copy(path)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(message.text)
+    bot.reply_to(message, f"✅ `{rel}` updated.{_after_edit_hint(uid, rel)}", parse_mode='Markdown')
+    logger.info(f"[EDIT] {rel} of user {uid} edited (text) by {message.from_user.id}")
+
+def edit_upload_callback(call):
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid file.", show_alert=True); return
+    if not _own_or_admin(call, uid):
+        bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+    rel = _file_by_idx(uid, idx)
+    if not rel:
+        bot.answer_callback_query(call.id, "⚠️ File not found (list changed).", show_alert=True); return
+    bot.answer_callback_query(call.id)
+    sent = bot.send_message(call.message.chat.id,
+                            f"📎 Send the revised `{rel}` as a DOCUMENT now, or /cancel.")
+    bot.register_next_step_handler(sent, _edit_doc_step, uid, rel)
+
+def _edit_doc_step(message, uid, rel):
+    if not (message.from_user.id == uid or message.from_user.id in admin_ids):
+        return
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Edit cancelled."); return
+    if not message.document:
+        retry = bot.reply_to(message, "⚠️ Please send the revised file as a document, or /cancel.")
+        bot.register_next_step_handler(retry, _edit_doc_step, uid, rel)
+        return
+    path = _safe_user_file_path(uid, rel)
+    if not path:
+        bot.reply_to(message, "⚠️ File not found."); return
+    try:
+        info = bot.get_file(message.document.file_id)
+        data = bot.download_file(info.file_path)
+    except Exception as e:
+        bot.reply_to(message, f"❌ Download failed: {e}"); return
+    _backup_file_copy(path)
+    with open(path, 'wb') as f:
+        f.write(data)
+    bot.reply_to(message, f"✅ `{rel}` updated ({len(data)} bytes).{_after_edit_hint(uid, rel)}", parse_mode='Markdown')
+    logger.info(f"[EDIT] {rel} of user {uid} replaced (document, {len(data)} bytes) by {message.from_user.id}")
+
+def owner_zip_callback(call):
+    """Zip a whole project folder and send it to the owner."""
+    try:
+        _, uid_str, idx_str = call.data.split('_', 2)
+        uid = int(uid_str); idx = int(idx_str)
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid project.", show_alert=True); return
+    scripts, projects, other = _folder_inventory(uid)
+    if not (0 <= idx < len(projects)):
+        bot.answer_callback_query(call.id, "⚠️ Project not found (list changed). Reopen the folder.", show_alert=True); return
+    project = projects[idx]
+    project_dir = _safe_user_file_path(uid, project)
+    if not project_dir or not os.path.isdir(project_dir):
+        bot.answer_callback_query(call.id, "⚠️ Project folder missing.", show_alert=True); return
+    if get_folder_size(project_dir) > 45 * 1024 * 1024:
+        bot.answer_callback_query(call.id, "⚠️ Project is >45 MB — too big for Telegram. Download individual files instead.", show_alert=True); return
+    bot.answer_callback_query(call.id, "📦 Zipping project...")
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=f"{project}_", suffix='.zip')
+        os.close(fd)
+        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for root, dirs, files in os.walk(project_dir):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    z.write(full, os.path.relpath(full, project_dir))
+        caption = (f"{header('PROJECT ZIP', '📦')}\n\n"
+                   f"📁 *{_md_safe(project)}*\n"
+                   f"👤 Owner: `{uid}`\n"
+                   f"💾 Size: *{format_storage_size(os.path.getsize(tmp_path))}*")
+        with open(tmp_path, 'rb') as f:
+            bot.send_document(call.message.chat.id, f, caption=caption, parse_mode='Markdown',
+                              visible_file_name=f"{project}.zip", keep=True)
+        logger.info(f"[OWNER] Downloaded project '{project}' ZIP of user {uid} by {call.from_user.id}")
+    except Exception as e:
+        logger.error(f"Project zip send failed for {project_dir}: {e}", exc_info=True)
+        bot.answer_callback_query(call.id, "❌ Could not send ZIP.", show_alert=True)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try: os.remove(tmp_path)
+            except Exception: pass
+
+# --- Extra admin tools ---
+def _wipe_user_files(uid):
+    """Stop everything of a user and delete their uploaded files (account stays)."""
+    projects = {fn.split('/', 1)[0] for fn, _ in user_files.get(uid, []) if '/' in fn}
+    rels = [fn for fn, _ in list(user_files.get(uid, []))]
+    killed = 0
+    for rel in rels:
+        killed += _kill_all_instances(uid, rel)
+    for key in list(bot_scripts.keys()):
+        if key.startswith(f"{uid}_"):
+            killed += _kill_instance_key(key)
+    folder = get_user_folder(uid)
+    if os.path.isdir(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+    _FOLDER_SIZE_CACHE.pop(os.path.abspath(folder), None)
+    with DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute('DELETE FROM user_files WHERE user_id=?', (uid,))
+            conn.execute('DELETE FROM zip_projects WHERE user_id=?', (uid,))
+            conn.commit()
+        finally:
+            conn.close()
+    user_files.pop(uid, None)
+    try:
+        backup.purge_from_backups(uid, rel_paths=rels, projects=sorted(projects))
+    except Exception as e:
+        logger.error(f"[WIPE] backup purge failed for {uid}: {e}")
+    logger.warning(f"[WIPE] user {uid}: stopped {killed} instance(s), deleted {len(rels)} file record(s), folder removed")
+    return killed, len(rels)
+
+def admin_dm_init_callback(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id,
+                           f"{header('MESSAGE A USER', '📢')}\n\nSend the target user's numeric ID now.\n/cancel to abort.",
+                           parse_mode='Markdown')
+    bot.register_next_step_handler(msg, _admin_dm_id_step)
+
+def _admin_dm_id_step(message):
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Cancelled."); return
+    try:
+        target_id = int((message.text or '').strip())
+    except Exception:
+        bot.reply_to(message, "❌ Invalid ID. Send a numeric user ID."); return
+    msg = bot.reply_to(message, f"✍️ Now send the message for user `{target_id}` (plain text). /cancel to abort.", parse_mode='Markdown')
+    bot.register_next_step_handler(msg, _admin_dm_text_step, target_id)
+
+def _admin_dm_text_step(message, target_id):
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Cancelled."); return
+    try:
+        bot.send_message(target_id, message.text, keep=True)
+        bot.reply_to(message, f"✅ Message sent to `{target_id}`.")
+        logger.info(f"[ADMIN-DM] admin {message.from_user.id} -> user {target_id}")
+    except Exception as e:
+        logger.error(f"[ADMIN-DM] send to {target_id} failed: {e}")
+        bot.reply_to(message, f"❌ Could not send (user may have blocked the bot): {e}")
+
+def admin_running_callback(call):
+    rows = []
+    for key, info in list(bot_scripts.items()):
+        if not _proc_alive(info):
+            continue
+        owner = info.get('script_owner_id')
+        fname = info.get('file_name', key)
+        inst = info.get('instance', 1)
+        display = fname if inst == 1 else f"{fname}#{inst}"
+        proc = info.get('process')
+        pid = getattr(proc, 'pid', '?')
+        started = info.get('start_time')
+        uptime = ''
+        try:
+            if started:
+                delta = datetime.now() - started
+                uptime = f" · ⏱ {int(delta.total_seconds() // 60)}m"
+        except Exception:
+            pass
+        rows.append((f"⏹ {owner} · {display} (PID {pid}){uptime}", f'stop_{owner}_{display}'))
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for label, cb in rows:
+        markup.add(types.InlineKeyboardButton(label, callback_data=cb))
+    markup.add(types.InlineKeyboardButton("🔙 Back to Main", callback_data='back_to_main'))
+    text = (f"{header('RUNNING SCRIPTS', '🟢')}\n\n"
+            f"🤖 Running instances: *{len(rows)}*\n"
+            f"Tap ⏹ to stop one instance.")
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Admin running list failed: {e}", exc_info=True)
+
+def admin_stopall_ask_callback(call):
+    total, _counts = _running_counts()
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(types.InlineKeyboardButton("✅ Yes, stop all", callback_data='admin_stopall_yes'),
+               types.InlineKeyboardButton("❌ Cancel", callback_data='back_to_main'))
+    bot.answer_callback_query(call.id)
+    bot.edit_message_text(
+        f"{header('STOP ALL SCRIPTS', '⏹')}\n\n⚠️ This stops *{total}* running instance(s) for ALL users.\nAre you sure?",
+        call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+
+def admin_stopall_yes_callback(call):
+    keys = [k for k, info in list(bot_scripts.items()) if _proc_alive(info)]
+    for key in keys:
+        _kill_instance_key(key)
+    logger.warning(f"[STOPALL] admin {call.from_user.id} stopped {len(keys)} instance(s)")
+    bot.answer_callback_query(call.id, f"⏹ Stopped {len(keys)} script(s).")
+    bot.edit_message_text(
+        f"{header('STOP ALL SCRIPTS', '⏹')}\n\n✅ Stopped *{len(keys)}* running instance(s).",
+        call.message.chat.id, call.message.message_id, reply_markup=None, parse_mode='Markdown')
+
+def admin_deluser_init_callback(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id,
+                           f"{header('DELETE USER FILES', '🗑️')}\n\nSend the user ID whose uploaded files will be stopped and deleted.\n(The account itself stays; only files are removed.)\n/cancel to abort.",
+                           parse_mode='Markdown')
+    bot.register_next_step_handler(msg, _admin_deluser_id_step)
+
+def _admin_deluser_id_step(message):
+    if message.from_user.id not in admin_ids:
+        return
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Cancelled."); return
+    try:
+        uid = int((message.text or '').strip())
+    except Exception:
+        bot.reply_to(message, "❌ Invalid ID. Send a numeric user ID."); return
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(types.InlineKeyboardButton("✅ Yes, delete files", callback_data=f'admin_delyes_{uid}'),
+               types.InlineKeyboardButton("❌ Cancel", callback_data='back_to_main'))
+    bot.reply_to(message,
+                 f"⚠️ Delete ALL files of user `{uid}`?\nTheir scripts will be stopped and their folder erased.",
+                 reply_markup=markup, parse_mode='Markdown')
+
+def admin_delyes_callback(call):
+    try:
+        uid = int(call.data.rsplit('_', 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid user.", show_alert=True); return
+    if uid == OWNER_ID:
+        bot.answer_callback_query(call.id, "⚠️ Cannot wipe the owner.", show_alert=True); return
+    bot.answer_callback_query(call.id, "🗑️ Deleting user files...")
+    killed, nfiles = _wipe_user_files(uid)
+    bot.edit_message_text(
+        f"{header('USER FILES DELETED', '🗑️')}\n\n👤 User: `{uid}`\n⏹ Stopped: *{killed}* instance(s)\n📁 Deleted files: *{nfiles}*",
+        call.message.chat.id, call.message.message_id, reply_markup=None, parse_mode='Markdown')
 
 # --- User Callbacks ---
 def manual_install_callback(call):
@@ -3716,6 +4963,8 @@ def build_files_markup(user_id, back_to_main=True):
     markup = types.InlineKeyboardMarkup(row_width=1)
     for text, cb in sorted(rows):
         markup.add(types.InlineKeyboardButton(text, callback_data=cb))
+    markup.add(types.InlineKeyboardButton("▶️ Run All My Scripts", callback_data='my_runall'))
+    markup.add(types.InlineKeyboardButton("⏹ Stop All Mine", callback_data='my_stopall'))
     if back_to_main:
         markup.add(types.InlineKeyboardButton("🔙 Back to Main", callback_data='back_to_main'))
     return markup
@@ -3772,7 +5021,8 @@ def file_control_callback(call):
             return
 
         user_files_list = user_files.get(script_owner_id, [])
-        if not any(f[0] == file_name for f in user_files_list):
+        _base = _base_file_name(file_name)
+        if not any(f[0] == _base for f in user_files_list):
             logger.warning(f"File '{file_name}' not found for user {script_owner_id} during control.")
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True)
             # If admin was viewing, this might be confusing. For now, just show their own.
@@ -3782,7 +5032,7 @@ def file_control_callback(call):
         bot.answer_callback_query(call.id) 
         is_running = is_bot_running(script_owner_id, file_name)
         status_text = '🟢 Running' if is_running else '🔴 Stopped'
-        file_type = next((f[1] for f in user_files_list if f[0] == file_name), '?') 
+        file_type = next((f[1] for f in user_files_list if f[0] == _base), '?')
         try:
             bot.edit_message_text(
                 _control_panel_text(file_name, file_type, script_owner_id, status_text),
@@ -3813,32 +5063,28 @@ def start_bot_callback(call):
             bot.answer_callback_query(call.id, "⚠️ Permission denied to start this script.", show_alert=True); return
 
         user_files_list = user_files.get(script_owner_id, [])
-        file_info = next((f for f in user_files_list if f[0] == file_name), None)
+        file_info = next((f for f in user_files_list if f[0] == _base_file_name(file_name)), None)
         if not file_info:
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); check_files_callback(call); return
 
         file_type = file_info[1]
         user_folder = get_user_folder(script_owner_id)
-        file_path = os.path.join(user_folder, file_name)
+        file_path = os.path.join(user_folder, _base_file_name(file_name))
 
         if not os.path.exists(file_path):
             bot.answer_callback_query(call.id, f"⚠️ Error: File `{file_name}` missing! Re-upload.", show_alert=True)
             # Do NOT auto-remove from DB — keep record so user can re-upload
             return
 
-        if is_bot_running(script_owner_id, file_name):
-            bot.answer_callback_query(call.id, f"⚠️ Script '{file_name}' already running.", show_alert=True)
-            try: bot.edit_message_reply_markup(chat_id_for_reply, call.message.message_id, reply_markup=create_control_buttons(script_owner_id, file_name, True))
-            except Exception as e: logger.error(f"Error updating buttons (already running): {e}")
-            return
-
+        # Already running? Starting again launches the next instance (#2, #3...)
+        # of the same folder-qualified file instead of blocking.
         bot.answer_callback_query(call.id, f"⏳ Attempting to start {file_name} for user {script_owner_id}...")
 
         # Pass call.message as message_obj_for_reply so feedback goes to the person who clicked
         if file_type == 'py':
-            threading.Thread(target=run_script, args=(file_path, script_owner_id, user_folder, file_name, call.message)).start()
+            threading.Thread(target=run_script, args=(file_path, script_owner_id, user_folder, _base_file_name(file_name), call.message)).start()
         elif file_type == 'js':
-            threading.Thread(target=run_js_script, args=(file_path, script_owner_id, user_folder, file_name, call.message)).start()
+            threading.Thread(target=run_js_script, args=(file_path, script_owner_id, user_folder, _base_file_name(file_name), call.message)).start()
         else:
              bot.send_message(chat_id_for_reply, f"❌ Error: Unknown file type '{file_type}' for '{file_name}'."); return 
 
@@ -3878,7 +5124,7 @@ def stop_bot_callback(call):
             bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
 
         user_files_list = user_files.get(script_owner_id, [])
-        file_info = next((f for f in user_files_list if f[0] == file_name), None)
+        file_info = next((f for f in user_files_list if f[0] == _base_file_name(file_name)), None)
         if not file_info:
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); check_files_callback(call); return
 
@@ -3931,12 +5177,12 @@ def restart_bot_callback(call):
             bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
 
         user_files_list = user_files.get(script_owner_id, [])
-        file_info = next((f for f in user_files_list if f[0] == file_name), None)
+        file_info = next((f for f in user_files_list if f[0] == _base_file_name(file_name)), None)
         if not file_info:
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); check_files_callback(call); return
 
         file_type = file_info[1]; user_folder = get_user_folder(script_owner_id)
-        file_path = os.path.join(user_folder, file_name); script_key = f"{script_owner_id}_{file_name}"
+        file_path = os.path.join(user_folder, _base_file_name(file_name)); script_key = f"{script_owner_id}_{file_name}"
 
         if not os.path.exists(file_path):
             bot.answer_callback_query(call.id, f"⚠️ Error: File `{file_name}` missing! Re-upload.", show_alert=True)
@@ -3953,9 +5199,9 @@ def restart_bot_callback(call):
 
         logger.info(f"Restart: Starting script {script_key}...")
         if file_type == 'py':
-            threading.Thread(target=run_script, args=(file_path, script_owner_id, user_folder, file_name, call.message)).start()
+            threading.Thread(target=run_script, args=(file_path, script_owner_id, user_folder, _base_file_name(file_name), call.message)).start()
         elif file_type == 'js':
-            threading.Thread(target=run_js_script, args=(file_path, script_owner_id, user_folder, file_name, call.message)).start()
+            threading.Thread(target=run_js_script, args=(file_path, script_owner_id, user_folder, _base_file_name(file_name), call.message)).start()
         else:
              bot.send_message(chat_id_for_reply, f"❌ Unknown type '{file_type}' for '{file_name}'."); return
 
@@ -3995,42 +5241,42 @@ def delete_bot_callback(call):
             bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
 
         user_files_list = user_files.get(script_owner_id, [])
-        if not any(f[0] == file_name for f in user_files_list):
+        _base = _base_file_name(file_name)
+        if not any(f[0] == _base for f in user_files_list):
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); check_files_callback(call); return
 
-        launch_info.pop(f"{script_owner_id}_{file_name}", None)   # being deleted: self-heal must not restart it
-        bot.answer_callback_query(call.id, f"🗑️ Deleting {file_name} for user {script_owner_id}...")
-        script_key = f"{script_owner_id}_{file_name}"
-        if is_bot_running(script_owner_id, file_name):
-            logger.info(f"Delete: Stopping {script_key}...")
-            process_info = bot_scripts.get(script_key)
-            if process_info: kill_process_tree(process_info)
-            if script_key in bot_scripts: del bot_scripts[script_key]
-            time.sleep(0.5) 
+        _kill_all_instances(script_owner_id, _base)   # stop every instance (#1, #2...)
+        bot.answer_callback_query(call.id, f"🗑️ Deleting {_base} for user {script_owner_id}...")
+        time.sleep(0.5)
 
         user_folder = get_user_folder(script_owner_id)
-        file_path = os.path.join(user_folder, file_name)
-        log_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
+        file_path = os.path.join(user_folder, _base)
         deleted_disk = []
         if os.path.exists(file_path):
-            try: os.remove(file_path); deleted_disk.append(file_name); logger.info(f"Deleted file: {file_path}")
+            try: os.remove(file_path); deleted_disk.append(_base); logger.info(f"Deleted file: {file_path}")
             except OSError as e: logger.error(f"Error deleting {file_path}: {e}")
-        if os.path.exists(log_path):
-            try: os.remove(log_path); deleted_disk.append(os.path.basename(log_path)); logger.info(f"Deleted log: {log_path}")
-            except OSError as e: logger.error(f"Error deleting log {log_path}: {e}")
+        _stem = os.path.splitext(_base)[0]
+        _log_dir = os.path.dirname(os.path.join(user_folder, _stem)) or user_folder
+        _stem_base = os.path.basename(_stem)
+        if os.path.isdir(_log_dir):
+            for _candidate in os.listdir(_log_dir):
+                if _candidate == _stem_base + '.log' or re.match(re.escape(_stem_base) + r'_inst\d+\.log$', _candidate):
+                    _lp = os.path.join(_log_dir, _candidate)
+                    try: os.remove(_lp); deleted_disk.append(_candidate); logger.info(f"Deleted log: {_lp}")
+                    except OSError as e: logger.error(f"Error deleting log {_lp}: {e}")
 
-        remove_user_file_db(script_owner_id, file_name)
+        remove_user_file_db(script_owner_id, _base)
         backup.purge_from_backups(script_owner_id,
-                                  rel_paths=[file_name, os.path.splitext(file_name)[0] + '.log'])
+                                  rel_paths=[_base, _stem + '.log'])
         deleted_str = ", ".join(f"`{f}`" for f in deleted_disk) if deleted_disk else "associated files"
         try:
             bot.edit_message_text(
-                f"🗑️ Record `{file_name}` (User `{script_owner_id}`) and {deleted_str} deleted!",
+                f"🗑️ Record `{_base}` (User `{script_owner_id}`) and {deleted_str} deleted!",
                 chat_id_for_reply, call.message.message_id, reply_markup=None, parse_mode='Markdown'
             )
         except Exception as e:
             logger.error(f"Error editing msg after delete: {e}")
-            bot.send_message(chat_id_for_reply, f"🗑️ Record `{file_name}` deleted.", parse_mode='Markdown')
+            bot.send_message(chat_id_for_reply, f"🗑️ Record `{_base}` deleted.", parse_mode='Markdown')
     except (ValueError, IndexError) as e:
         logger.error(f"Error parsing delete callback '{call.data}': {e}")
         bot.answer_callback_query(call.id, "Error: Invalid delete command.", show_alert=True)
@@ -4050,11 +5296,11 @@ def logs_bot_callback(call):
             bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
 
         user_files_list = user_files.get(script_owner_id, [])
-        if not any(f[0] == file_name for f in user_files_list):
+        if not any(f[0] == _base_file_name(file_name) for f in user_files_list):
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); check_files_callback(call); return
 
         user_folder = get_user_folder(script_owner_id)
-        log_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
+        log_path = _log_path_for(user_folder, file_name)
         if not os.path.exists(log_path):
             bot.answer_callback_query(call.id, f"⚠️ No logs for '{file_name}'.", show_alert=True); return
 
@@ -4348,11 +5594,12 @@ def _retry_wait(e, default=2):
         return default
 
 def _console_markup(ended=False, owner_id=None, file_name=None):
-    # Only Restart (when ended) / Close Console — no Start/Up/Down paging buttons
+    # Restart (when ended) / Stop Script + Close Console (while running)
     markup = types.InlineKeyboardMarkup(row_width=1)
     if ended:
         markup.row(types.InlineKeyboardButton("🔄 Restart Console", callback_data=f'cs_restart_{owner_id}_{file_name}'))
     else:
+        markup.row(types.InlineKeyboardButton("⏹ Stop Script", callback_data=f'cs_stop_{owner_id}_{file_name}'))
         markup.row(types.InlineKeyboardButton("✖ Close Console", callback_data='lc_stop'))
     return markup
 
@@ -4392,7 +5639,7 @@ def _console_build(session, offset, img, owner_id):
         text = f"{block}\n<pre>{body}</pre>\n{hint}"
         png = None
     return {'text': text, 'png': png,
-            'markup': _console_markup(session['ended'], owner_id, session['file_name']),
+            'markup': _console_markup(session['ended'], owner_id, session['instance_key'].split('_', 1)[1] if session.get('instance_key') else session['file_name']),
             'offset': offset, 'key': (session['total'], offset, session['ended'])}
 
 def _console_bio(png):
@@ -4519,10 +5766,11 @@ def console_restart_callback(call):
         owner_id = int(owner_str)
         if not (call.from_user.id == owner_id or call.from_user.id in admin_ids):
             bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
-        file_info = next((f for f in user_files.get(owner_id, []) if f[0] == file_name), None)
+        file_info = next((f for f in user_files.get(owner_id, []) if f[0] == _base_file_name(file_name)), None)
         if not file_info:
             bot.answer_callback_query(call.id, "⚠️ File not found.", show_alert=True); return
         user_folder = get_user_folder(owner_id)
+        file_name = _base_file_name(file_name)
         file_path = os.path.join(user_folder, file_name)
         if not os.path.exists(file_path):
             bot.answer_callback_query(call.id, "⚠️ File missing. Re-upload it.", show_alert=True); return
@@ -4544,6 +5792,38 @@ def console_restart_callback(call):
     except Exception as e:
         logger.error(f"Error in console_restart_callback: {e}", exc_info=True)
         bot.answer_callback_query(call.id, "Restart failed.", show_alert=True)
+
+def console_stop_script_callback(call):
+    """Stop the script behind this live console (instance-aware)."""
+    try:
+        data = call.data[len('cs_stop_'):]
+        owner_str, file_name = data.split('_', 1)
+        owner_id = int(owner_str)
+        if not (call.from_user.id == owner_id or call.from_user.id in admin_ids):
+            bot.answer_callback_query(call.id, "⚠️ Permission denied.", show_alert=True); return
+        script_key = f"{owner_id}_{file_name}"
+        launch_info.pop(script_key, None)   # user stop: self-heal/watchdog must not restart it
+        info = bot_scripts.pop(script_key, None)
+        if info:
+            kill_process_tree(info)
+            bot.answer_callback_query(call.id, f"⏹ Stopping '{_base_file_name(file_name)}'...")
+            logger.info(f"[CONSOLE-STOP] {script_key} stopped by {call.from_user.id}")
+        else:
+            bot.answer_callback_query(call.id, "⚠️ Script is not running.", show_alert=True)
+            return
+        # Refresh now; the reader thread will mark the session ended (Restart button appears)
+        try:
+            att = console_attachments.get(call.message.chat.id)
+            if att and att.get('session', {}).get('instance_key', script_key) == script_key:
+                _console_push(call.message.chat.id, att, force=True)
+        except Exception as e:
+            logger.debug(f"Console stop refresh skipped: {e}")
+    except (ValueError, IndexError) as e:
+        logger.error(f"Error parsing console stop '{call.data}': {e}")
+        bot.answer_callback_query(call.id, "Error: Invalid stop data.", show_alert=True)
+    except Exception as e:
+        logger.error(f"Error in console_stop_script_callback: {e}", exc_info=True)
+        bot.answer_callback_query(call.id, "Stop failed.", show_alert=True)
 
 def _is_menu_text(text):
     rows = COMMAND_BUTTONS_LAYOUT_USER_SPEC + ADMIN_COMMAND_BUTTONS_LAYOUT_USER_SPEC
@@ -4861,6 +6141,60 @@ def subscription_management_callback(call):
                               call.message.chat.id, call.message.message_id, reply_markup=create_subscription_menu())
     except Exception as e: logger.error(f"Error showing sub menu: {e}")
 
+def my_profile_callback(call):
+    bot.answer_callback_query(call.id)
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(types.InlineKeyboardButton('📂 My Files', callback_data='check_files'),
+               types.InlineKeyboardButton('💎 VIP Price', callback_data='vip_price'))
+    markup.row(types.InlineKeyboardButton('🔙 Back to Main', callback_data='back_to_main'))
+    try:
+        bot.edit_message_text(_my_profile_text(call.from_user.id, call.from_user),
+                              call.message.chat.id, call.message.message_id,
+                              reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"My profile edit failed: {e}", exc_info=True)
+
+def my_runall_callback(call):
+    uid = call.from_user.id
+    folder = get_user_folder(uid)
+    started = 0; skipped = 0
+    for fn, ft in list(user_files.get(uid, [])):
+        if is_bot_running(uid, fn):
+            skipped += 1; continue
+        path = os.path.join(folder, fn)
+        if not os.path.exists(path):
+            continue
+        target = run_script if ft == 'py' else run_js_script if ft == 'js' else None
+        if target is None:
+            continue
+        threading.Thread(target=target, args=(path, uid, folder, fn, call.message), daemon=True).start()
+        started += 1
+        time.sleep(FAST_LAUNCH_GAP)
+    bot.answer_callback_query(call.id, f"▶️ Starting {started} script(s)...")
+    text = (f"{header('RUN ALL MY SCRIPTS', '▶️')}\n\n"
+            f"✅ Started: *{started}*\n⏭ Already running: *{skipped}*\n\n"
+            f"(Per-user limit {MAX_RUNNING_PER_USER} and server RAM guard still apply.)")
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                              reply_markup=build_files_markup(uid), parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Run-all-mine edit failed: {e}", exc_info=True)
+
+def my_stopall_callback(call):
+    uid = call.from_user.id
+    killed = 0
+    for key, info in list(bot_scripts.items()):
+        if info.get('script_owner_id') == uid and _proc_alive(info):
+            killed += _kill_instance_key(key)
+    bot.answer_callback_query(call.id, f"⏹ Stopped {killed} instance(s).")
+    text = (f"{header('STOP ALL MINE', '⏹')}\n\n"
+            f"✅ Stopped *{killed}* of your running instance(s).")
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                              reply_markup=build_files_markup(uid), parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Stop-all-mine edit failed: {e}", exc_info=True)
+
 def stats_callback(call): # Called by user and admin
     bot.answer_callback_query(call.id)
     _logic_statistics(call.message) 
@@ -4892,6 +6226,25 @@ def broadcast_init_callback(call):
     msg = bot.send_message(call.message.chat.id, "📢 Send message to broadcast.\n/cancel to abort.")
     bot.register_next_step_handler(msg, process_broadcast_message)
 
+def _broadcast_recipients(segment='all'):
+    users = set(active_users)
+    def is_vip(u):
+        if u not in vip_users:
+            return False
+        exp = vip_expiry.get(u)
+        return exp is None or exp > datetime.now()
+    def is_sub(u):
+        s = user_subscriptions.get(u) or {}
+        exp = s.get('expiry')
+        return bool(exp and exp > datetime.now())
+    if segment == 'vip':
+        return sorted(u for u in users if is_vip(u))
+    if segment == 'sub':
+        return sorted(u for u in users if is_vip(u) or is_sub(u))
+    if segment == 'free':
+        return sorted(u for u in users if not is_vip(u) and not is_sub(u))
+    return sorted(users)
+
 def process_broadcast_message(message):
     user_id = message.from_user.id
     if user_id not in admin_ids: bot.reply_to(message, "⚠️ Not authorized."); return
@@ -4904,19 +6257,25 @@ def process_broadcast_message(message):
          bot.register_next_step_handler(msg, process_broadcast_message)
          return
 
-    target_count = len(active_users)
-    markup = types.InlineKeyboardMarkup()
-    markup.row(types.InlineKeyboardButton("✅ Confirm & Send", callback_data=f"confirm_broadcast_{message.message_id}"),
-               types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_broadcast"))
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(types.InlineKeyboardButton(f"🌍 All ({len(_broadcast_recipients('all'))})", callback_data="bcseg_all"),
+               types.InlineKeyboardButton(f"💎 VIP ({len(_broadcast_recipients('vip'))})", callback_data="bcseg_vip"))
+    markup.row(types.InlineKeyboardButton(f"⭐ Premium+VIP ({len(_broadcast_recipients('sub'))})", callback_data="bcseg_sub"),
+               types.InlineKeyboardButton(f"🆓 Free ({len(_broadcast_recipients('free'))})", callback_data="bcseg_free"))
+    markup.row(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_broadcast"))
 
     preview_text = broadcast_content[:1000].strip() if broadcast_content else "(Media message)"
-    bot.reply_to(message, f"⚠️ Confirm Broadcast:\n\n```\n{preview_text}\n```\n" 
-                          f"To **{target_count}** users. Sure?", reply_markup=markup, parse_mode='Markdown')
+    bot.reply_to(message, f"⚠️ Who should receive this broadcast?\n\n```\n{preview_text}\n```",
+                         reply_markup=markup, parse_mode='Markdown')
 
 def handle_confirm_broadcast(call):
     user_id = call.from_user.id
     chat_id = call.message.chat.id
     if user_id not in admin_ids: bot.answer_callback_query(call.id, "⚠️ Admin only.", show_alert=True); return
+    segment = call.data.rsplit('_', 1)[1] if call.data.startswith('bcseg_') else 'all'
+    if segment not in ('all', 'vip', 'sub', 'free'):
+        segment = 'all'
+    recipients = _broadcast_recipients(segment)
     try:
         original_message = call.message.reply_to_message
         if not original_message: raise ValueError("Could not retrieve original message.")
@@ -4938,13 +6297,13 @@ def handle_confirm_broadcast(call):
             raise ValueError("Message has no text or supported media for broadcast.")
 
         bot.answer_callback_query(call.id, "🚀 Starting broadcast...")
-        bot.edit_message_text(f"📢 Broadcasting to {len(active_users)} users...",
+        bot.edit_message_text(f"📢 Broadcasting ({segment}) to {len(recipients)} users...",
                               chat_id, call.message.message_id, reply_markup=None)
         # Pass all potential content types to execute_broadcast
         thread = threading.Thread(target=execute_broadcast, args=(
             broadcast_text, broadcast_photo_id, broadcast_video_id, 
             original_message.caption if (broadcast_photo_id or broadcast_video_id) else None, # Pass caption
-            chat_id))
+            chat_id), kwargs={'segment': segment})
         thread.start()
     except ValueError as ve: 
         logger.error(f"Error retrieving msg for broadcast confirm: {ve}")
@@ -4961,11 +6320,11 @@ def handle_cancel_broadcast(call):
         try: bot.delete_message(call.message.chat.id, call.message.reply_to_message.message_id)
         except: pass
 
-def execute_broadcast(broadcast_text, photo_id, video_id, caption, admin_chat_id):
+def execute_broadcast(broadcast_text, photo_id, video_id, caption, admin_chat_id, segment='all'):
     sent_count = 0; failed_count = 0; blocked_count = 0
     start_exec_time = time.time() 
-    users_to_broadcast = list(active_users); total_users = len(users_to_broadcast)
-    logger.info(f"Executing broadcast to {total_users} users.")
+    users_to_broadcast = _broadcast_recipients(segment); total_users = len(users_to_broadcast)
+    logger.info(f"Executing broadcast ({segment}) to {total_users} users.")
     batch_size = 25; delay_batches = 1.5
 
     for i, user_id_bc in enumerate(users_to_broadcast): # Renamed
@@ -5003,11 +6362,169 @@ def execute_broadcast(broadcast_text, photo_id, video_id, caption, admin_chat_id
         elif i % 5 == 0: time.sleep(0.2) 
 
     duration = round(time.time() - start_exec_time, 2)
-    result_msg = (f"📢 Broadcast Complete!\n\n✅ Sent: {sent_count}\n❌ Failed: {failed_count}\n"
+    result_msg = (f"📢 Broadcast Complete! ({segment})\n\n✅ Sent: {sent_count}\n❌ Failed: {failed_count}\n"
                   f"🚫 Blocked/Inactive: {blocked_count}\n👥 Targets: {total_users}\n⏱️ Duration: {duration}s")
     logger.info(result_msg)
     try: bot.send_message(admin_chat_id, result_msg)
     except Exception as e: logger.error(f"Failed to send broadcast result to admin {admin_chat_id}: {e}")
+
+def _boosts_card_text(uid):
+    lines = _boost_lines(uid)
+    if lines:
+        body = "\n".join(lines)
+    else:
+        body = "(no paid boosts)"
+    return (f"{header('PAID BOOSTS', '🛒')}\n\n"
+            f"👤 User: *{_profile_name(uid) or '—'}* (`{_profile_username(uid) or '—'}`)\n"
+            f"🆔 ID: `{uid}`\n"
+            f"💾 Storage limit: *{format_storage_size(_effective_storage_limit(uid))}*\n"
+            f"📦 ZIP limit: *{get_user_zip_limit(uid)}*\n"
+            f"🤖 Per-user running cap: *{MAX_RUNNING_PER_USER + _user_boost(uid)['running']}*\n\n"
+            f"{divider(12)}\n{body}")
+
+def _boost_grid_markup(uid):
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.row(
+        types.InlineKeyboardButton("💾 +50MB", callback_data=f'boostadd_{uid}_storage_mb_50'),
+        types.InlineKeyboardButton("💾 +200MB", callback_data=f'boostadd_{uid}_storage_mb_200'),
+        types.InlineKeyboardButton("💾 +1GB", callback_data=f'boostadd_{uid}_storage_mb_1024'))
+    markup.row(
+        types.InlineKeyboardButton("🤖 +1 run", callback_data=f'boostadd_{uid}_running_1'),
+        types.InlineKeyboardButton("🤖 +3 run", callback_data=f'boostadd_{uid}_running_3'),
+        types.InlineKeyboardButton("🤖 +5 run", callback_data=f'boostadd_{uid}_running_5'))
+    markup.row(
+        types.InlineKeyboardButton("📦 +5 ZIP", callback_data=f'boostadd_{uid}_zip_5'),
+        types.InlineKeyboardButton("📦 +20 ZIP", callback_data=f'boostadd_{uid}_zip_20'),
+        types.InlineKeyboardButton("🔄 AutoRestart∞", callback_data=f'boostadd_{uid}_autoheal_1'))
+    markup.row(types.InlineKeyboardButton("🗑️ Remove All Boosts", callback_data=f'boostclear_{uid}'))
+    markup.row(types.InlineKeyboardButton("🔙 Admin Panel", callback_data='admin_panel'))
+    return markup
+
+def boosts_menu_callback(call):
+    bot.answer_callback_query(call.id)
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("🎁 Grant Boosts to User", callback_data='boost_grant'))
+    markup.add(types.InlineKeyboardButton("📋 View User Boosts", callback_data='boost_view'))
+    if call.from_user.id == OWNER_ID:
+        markup.add(types.InlineKeyboardButton("💰 Set Boost Price List", callback_data='boost_price_set'))
+    markup.add(types.InlineKeyboardButton("🔙 Back to Admin Panel", callback_data='admin_panel'))
+    try:
+        bot.edit_message_text(
+            f"{header('PAID BOOSTS', '🛒')}\n\n"
+            f"Sell boost packs, take payment outside the bot, then grant them here.\n"
+            f"Boosts apply instantly and are saved in the database.\n\n"
+            f"{_boost_price_text()}",
+            call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Boosts menu failed: {e}", exc_info=True)
+
+def _boost_price_text():
+    return bot_settings.get('boost_price') or DEFAULT_BOOST_PRICE
+
+def boost_grant_init_callback(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id, "🛒 Enter the buyer's User ID.\n/cancel to abort.")
+    bot.register_next_step_handler(msg, _boost_id_step)
+
+def _boost_id_step(message):
+    if message.from_user.id not in admin_ids:
+        return
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Cancelled."); return
+    try:
+        uid = int((message.text or '').strip())
+    except Exception:
+        bot.reply_to(message, "❌ Invalid ID. Send a numeric user ID."); return
+    bot.reply_to(message, _boosts_card_text(uid) + "\n\nTap a pack to grant it:",
+                 reply_markup=_boost_grid_markup(uid), parse_mode='Markdown')
+
+def boost_view_init_callback(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id, "📋 Enter User ID to view their boosts.\n/cancel to abort.")
+    bot.register_next_step_handler(msg, _boost_view_id_step)
+
+def _boost_view_id_step(message):
+    if message.from_user.id not in admin_ids:
+        return
+    if message.text and message.text.strip() == '/cancel':
+        bot.reply_to(message, "❌ Cancelled."); return
+    try:
+        uid = int((message.text or '').strip())
+    except Exception:
+        bot.reply_to(message, "❌ Invalid ID. Send a numeric user ID."); return
+    bot.reply_to(message, _boosts_card_text(uid), parse_mode='Markdown')
+
+def boost_add_callback(call):
+    try:
+        _parts = call.data.split('_')
+        uid = int(_parts[1]); amount = int(_parts[-1]); kind = '_'.join(_parts[2:-1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid boost.", show_alert=True); return
+    if kind not in ('storage_mb', 'running', 'zip', 'autoheal'):
+        bot.answer_callback_query(call.id, "Error: Invalid boost.", show_alert=True); return
+    new_boosts = apply_user_boost(uid, kind, amount, call.from_user.id)
+    label = {'storage_mb': f"+{amount} MB storage", 'running': f"+{amount} running slot(s)",
+             'zip': f"+{amount} ZIP project(s)", 'autoheal': "Unlimited auto-restart"}[kind]
+    bot.answer_callback_query(call.id, f"✅ Granted: {label}")
+    try:
+        bot.send_message(uid,
+                         f"{header('BOOST ACTIVATED', '🛒')}\n\n🎁 You received: *{label}*\n"
+                         f"Thank you for your purchase! Use /profile to see your boosts.",
+                         parse_mode='Markdown', keep=True, message_effect_id=EFFECT_PARTY)
+    except Exception as e:
+        logger.debug(f"[BOOST] notify user {uid} failed: {e}")
+    _send_premium_sticker(uid, '🎉')
+    try:
+        bot.edit_message_text(_boosts_card_text(uid) + "\n\nTap a pack to grant more:",
+                              call.message.chat.id, call.message.message_id,
+                              reply_markup=_boost_grid_markup(uid), parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Boost add edit failed: {e}", exc_info=True)
+
+def boost_clear_ask_callback(call):
+    try:
+        uid = int(call.data.rsplit('_', 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid user.", show_alert=True); return
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(types.InlineKeyboardButton("✅ Yes, remove all", callback_data=f'boostclearA_{uid}'),
+               types.InlineKeyboardButton("❌ Cancel", callback_data='admin_panel'))
+    bot.answer_callback_query(call.id)
+    bot.edit_message_text(f"⚠️ Remove ALL paid boosts from user `{uid}`?",
+                          call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
+
+def boost_clear_callback(call):
+    try:
+        uid = int(call.data.rsplit('_', 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "Error: Invalid user.", show_alert=True); return
+    clear_user_boosts(uid, call.from_user.id)
+    bot.answer_callback_query(call.id, "🗑️ Boosts removed.")
+    try:
+        bot.edit_message_text(_boosts_card_text(uid) + "\n\n(All boosts removed.)",
+                              call.message.chat.id, call.message.message_id, reply_markup=None, parse_mode='Markdown')
+    except Exception:
+        pass
+
+def boost_price_set_init_callback(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id, "💰 Enter boost price list text (one pack per line).\n/cancel to abort.")
+    bot.register_next_step_handler(msg, _process_set_boost_price)
+
+def _process_set_boost_price(message):
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "⚠️ Owner only."); return
+    text = (message.text or '').strip()
+    if not text or text.lower() == '/cancel':
+        bot.reply_to(message, "Price update cancelled."); return
+    if len(text) > 500:
+        bot.reply_to(message, "⚠️ Keep it under 500 characters."); return
+    try:
+        save_bot_setting_db('boost_price', text)
+        bot.reply_to(message, f"✅ Boost price list set:\n{text}")
+    except Exception as e:
+        logger.error(f"Error saving boost price: {e}", exc_info=True)
+        bot.reply_to(message, "Error.")
 
 def admin_panel_callback(call):
     bot.answer_callback_query(call.id)
@@ -5359,8 +6876,12 @@ def _vip_info_text(user_id):
             status += f"\n⏳ VIP valid till: {exp:%Y-%m-%d %H:%M}"
     else:
         status = f"📦 Your storage: {storage_display_text(user_id)}"
+    _own_boosts = _boost_lines(user_id)
+    _own_boost_txt = ("\n\n🛒 Your active boosts:\n" + "\n".join(_own_boosts)) if _own_boosts else ""
     return (f"💎 VIP Plan\n\n💰 Price:\n{get_vip_price()}\n♾️ Benefit: Unlimited storage\n\n"
-            f"{status}\n\nTo get VIP, contact the owner.")
+            f"{status}{_own_boost_txt}\n\n"
+            f"🛒 Paid Boosts (buy packs from the owner):\n{_boost_price_text()}\n\n"
+            f"To buy VIP or boosts, contact the owner.")
 
 def _vip_info_markup(back=True):
     markup = types.InlineKeyboardMarkup()
@@ -5489,12 +7010,20 @@ def process_user_info(message):
         user_id = int(message.text.strip())
         if user_id <= 0: raise ValueError("ID must be positive")
         
-        # Gather user information
+        # Gather user information (profile saved on /start + usage)
+        prof = _get_user_profile(user_id) or {}
         info_parts = []
-        
-        # Basic info
-        info_parts.append(f"👤 **User ID:** `{user_id}`")
-        
+        info_parts.append(header(f'USER {user_id}', '👤'))
+        info_parts.append("")
+        info_parts.append(f"👤 **Name:** {_md_safe((prof.get('first_name') or '') + ' ' + (prof.get('last_name') or ''))}")
+        info_parts.append(f"🔗 **Username:** @{prof['username']}" if prof.get('username') else "🔗 **Username:** —")
+        info_parts.append(f"🆔 **User ID:** `{user_id}`")
+        if prof.get('language_code'):
+            info_parts.append(f"🌐 **Language:** `{prof['language_code']}`")
+        info_parts.append(f"🕒 **Joined:** `{str(prof.get('joined_at'))[:19] if prof.get('joined_at') else '—'}`")
+        info_parts.append(f"👀 **Last seen:** `{str(prof.get('last_seen_at'))[:19] if prof.get('last_seen_at') else '—'}`")
+        info_parts.append("")
+
         # Status
         if user_id == OWNER_ID:
             info_parts.append("👑 **Status:** Owner")
@@ -5502,6 +7031,9 @@ def process_user_info(message):
             info_parts.append("🛡️ **Status:** Admin")
         elif user_id in banned_users:
             info_parts.append("🚫 **Status:** Banned")
+        elif user_id in vip_users:
+            exp = vip_expiry.get(user_id)
+            info_parts.append(f"💎 **Status:** VIP" + (f" (expires in {(exp - datetime.now()).days} days)" if exp and exp > datetime.now() else " (permanent)" if exp is None and user_id in vip_users else ""))
         elif user_id in user_subscriptions:
             expiry = user_subscriptions[user_id].get('expiry')
             if expiry and expiry > datetime.now():
@@ -5511,27 +7043,25 @@ def process_user_info(message):
                 info_parts.append("🆓 **Status:** Free User (Expired subscription)")
         else:
             info_parts.append("🆓 **Status:** Free User")
-        
-        # Files
+
+        # Usage
         file_count = get_user_file_count(user_id)
         file_limit = get_user_file_limit(user_id)
         info_parts.append(f"📁 **Single Files:** {file_count}/{file_limit if file_limit != float('inf') else 'Unlimited'}")
         info_parts.append(f"📚 **ZIP Projects:** {zip_usage_text(user_id)}")
-        
+        info_parts.append(f"💾 **Storage Used:** {storage_display_text(user_id)}")
+
         # Custom limit
         if user_id in user_limits:
             info_parts.append(f"⚙️ **Custom Limit:** {user_limits[user_id]}")
-        
-        # Active scripts
-        running_scripts = 0
-        for file_name, _ in user_files.get(user_id, []):
-            if is_bot_running(user_id, file_name):
-                running_scripts += 1
+
+        # Active scripts (instances)
+        _total, _counts = _running_counts()
+        running_scripts = _counts.get(user_id, 0)
         info_parts.append(f"🤖 **Running Scripts:** {running_scripts}")
-        
-        # Last seen (if in active users)
+
         if user_id in active_users:
-            info_parts.append("🟢 **Status:** Active")
+            info_parts.append("🟢 **Registered:** Yes (in active users)")
         
         info_text = "\n".join(info_parts)
         bot.reply_to(message, info_text, parse_mode='Markdown')
@@ -5550,7 +7080,7 @@ def all_users_callback(call):
             return
         
         users_list = list(active_users)
-        chunk_size = 20
+        chunk_size = 12
         total_pages = (len(users_list) + chunk_size - 1) // chunk_size
         
         # Create pagination
@@ -5577,7 +7107,9 @@ def display_users_list(chat_id, message_id, users_list, page, total_pages, chunk
             status = "⭐"
         else: status = "🆓"
         
-        message_text += f"{i}. `{user_id}` {status}\n"
+        _name = _profile_name(user_id) or "Unknown"
+        _uname = _profile_username(user_id) or "—"
+        message_text += f"{i}. {_name} ({_uname}) · `{user_id}` {status} · 📁 {get_user_file_count(user_id)} files\n"
     
     markup = types.InlineKeyboardMarkup(row_width=3)
     
@@ -5609,7 +7141,7 @@ def handle_users_page(call):
     try:
         page = int(call.data.split('_')[2])
         users_list = list(active_users)
-        chunk_size = 20
+        chunk_size = 12
         total_pages = (len(users_list) + chunk_size - 1) // chunk_size
         
         if 0 <= page < total_pages:
@@ -5712,7 +7244,8 @@ def system_info_callback(call):
         info_parts.append("🤖 **Bot Information:**")
         info_parts.append(f"• Python: {platform.python_version()}")
         info_parts.append(f"• Platform: {platform.platform()}")
-        info_parts.append(f"• Uptime: {time.strftime('%H:%M:%S', time.gmtime(time.time() - psutil.boot_time()))}")
+        info_parts.append(f"• Host uptime: {_fmt_uptime(time.time() - psutil.boot_time())}")
+        info_parts.append(f"• Bot uptime: {_fmt_uptime(time.time() - _BOT_STARTED_AT)}")
         
         # System info
         info_parts.append("\n💻 **System Information:**")
@@ -5722,7 +7255,11 @@ def system_info_callback(call):
             disk = psutil.disk_usage('/')
             
             info_parts.append(f"• CPU Usage: {cpu_percent}%")
-            info_parts.append(f"• Memory: {memory.percent}% used ({memory.used//1024//1024}MB/{memory.total//1024//1024}MB)")
+            _cg = _cgroup_memory()
+            if _cg:
+                _usage, _limit = _cg
+                info_parts.append(f"• Container RAM: {_usage * 100.0 / _limit:.0f}% used ({_usage // (1024 * 1024)}MB/{_limit // (1024 * 1024)}MB)")
+            info_parts.append(f"• Host Memory: {memory.percent}% used ({memory.used//1024//1024}MB/{memory.total//1024//1024}MB)")
             info_parts.append(f"• Disk: {disk.percent}% used ({disk.used//1024//1024}MB/{disk.total//1024//1024}MB)")
         except Exception as e:
             info_parts.append(f"• System stats error: {str(e)}")
@@ -5730,7 +7267,8 @@ def system_info_callback(call):
         # Bot stats
         info_parts.append("\n📊 **Bot Statistics:**")
         info_parts.append(f"• Active Users: {len(active_users)}")
-        info_parts.append(f"• Running Scripts: {len(bot_scripts)}")
+        info_parts.append(f"• Running Scripts: {_running_counts()[0]}")
+        info_parts.append(f"• Script cap: {MAX_RUNNING_TOTAL} total / {MAX_RUNNING_PER_USER} per user")
         info_parts.append(f"• Total Files: {sum(len(files) for files in user_files.values())}")
         info_parts.append(f"• Bot Status: {'🔒 Locked' if bot_locked else '🔓 Unlocked'}")
         
@@ -6227,7 +7765,7 @@ def watchdog_loop():
                 if storage_blocks_run(owner):
                     continue
                 hist = [t for t in _restart_hist.get(key, []) if now - t < 3600]
-                if owner != OWNER_ID and len(hist) >= RESTART_MAX_PER_HOUR:
+                if owner != OWNER_ID and not _user_boost(owner)['autoheal'] and len(hist) >= RESTART_MAX_PER_HOUR:
                     if len(hist) == RESTART_MAX_PER_HOUR:
                         # No user notification — just stop auto-restarting this script
                         logger.warning(f"[WATCHDOG] Auto-restart disabled for {key} (too many restarts this hour)")
@@ -6305,6 +7843,8 @@ if __name__ == '__main__':
     keep_alive()
     threading.Thread(target=storage_monitor_loop, daemon=True).start()
     threading.Thread(target=vip_expiry_loop, daemon=True).start()
+    threading.Thread(target=script_schedule_loop, daemon=True).start()
+    threading.Thread(target=expiry_reminder_loop, daemon=True).start()
     threading.Thread(target=backup.loop, daemon=True).start()
     threading.Thread(target=watchdog_loop, daemon=True).start()
     threading.Thread(target=resume_saved_scripts, daemon=True).start()
@@ -6334,6 +7874,19 @@ if __name__ == '__main__':
         ])
     except Exception as e:
         logger.warning(f"Could not register bot commands: {e}")
+    try:
+        bot.set_my_description(
+            f"⚡ {BRAND} — Premium Bot Hosting\n\n"
+            "🚀 Host & run Python (.py), JavaScript (.js) and ZIP projects 24/7\n"
+            "📺 Live console in chat + ⏹ instant stop\n"
+            "👤 /profile — your account, usage & expiry in one place\n"
+            "💎 VIP plans & 🛒 paid boosts (storage, running slots, ZIP projects)\n"
+            "⏰ Daily auto-restart · 🔄 Self-healing · 💾 Auto backups\n\n"
+            f"Support: {YOUR_USERNAME}\nUpdates: {UPDATE_CHANNEL}")
+        bot.set_my_short_description(
+            f"⚡ Premium hosting for your bots — run .py/.js/ZIP projects 24/7 · Support: {YOUR_USERNAME}")
+    except Exception as e:
+        logger.warning(f"Could not set bot descriptions: {e}")
     logger.info("🚀 Starting polling...")
     while True:
         try:

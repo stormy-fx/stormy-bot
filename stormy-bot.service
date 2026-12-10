@@ -1,0 +1,20 @@
+[Unit]
+Description=STORMY FX Hosting Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/stormy-bot
+ExecStart=/home/ubuntu/stormy-bot/venv/bin/python hosting_bot.py
+Restart=always
+RestartSec=5
+# Bot also writes its own rotated log to inf/bot.log; journal keeps stdout too.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=stormy-bot
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
