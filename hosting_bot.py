@@ -900,12 +900,111 @@ def has_unlimited_storage(user_id):
     """No storage limit for Owner, admins and VIP users"""
     return user_id == OWNER_ID or user_id in admin_ids or user_id in vip_users
 
-def get_folder_size(folder, exclude=None):
-    """Total size (bytes) of all files inside the folder, including subfolders."""
-    excl = {os.path.abspath(p) for p in (exclude or [])}
+# --- Launch guards (keep the VPS alive under load) ---
+# Defaults are tuned for a small VPS. Override in .env:
+#   MAX_RUNNING_TOTAL=25, MAX_RUNNING_PER_USER=3, HOST_MEM_LIMIT_PERCENT=88
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+MAX_RUNNING_TOTAL = max(1, _env_int('MAX_RUNNING_TOTAL', 25))
+MAX_RUNNING_PER_USER = max(1, _env_int('MAX_RUNNING_PER_USER', 3))
+HOST_MEM_LIMIT_PERCENT = min(99, max(50, _env_int('HOST_MEM_LIMIT_PERCENT', 88)))
+
+def _cgroup_memory_percent(base='/sys/fs/cgroup'):
+    """Memory usage % of this container's cgroup limit, or None if unavailable.
+
+    Matters on Railway/containers: /proc/meminfo (and psutil) report the HOST's
+    RAM (e.g. 184/322 GB), while the kernel OOM-kills at the container limit.
+    """
+    pairs = [
+        (os.path.join(base, 'memory.max'), os.path.join(base, 'memory.current')),
+        (os.path.join(base, 'memory', 'memory.limit_in_bytes'),
+         os.path.join(base, 'memory', 'memory.usage_in_bytes')),
+    ]
+    for limit_path, usage_path in pairs:
+        try:
+            with open(limit_path) as f:
+                limit = int(f.read().strip())
+            if limit <= 0 or limit >= (1 << 62):   # 'max' / unlimited sentinel
+                continue
+            with open(usage_path) as f:
+                usage = int(f.read().strip())
+            return usage * 100.0 / limit
+        except Exception:
+            continue
+    return None
+
+def _host_memory_percent():
+    pct = _cgroup_memory_percent()
+    if pct is not None:
+        return pct
+    try:
+        return psutil.virtual_memory().percent
+    except Exception:
+        return 0.0
+
+def _running_counts():
+    """(total_alive, {owner_id: alive}) based on tracked child processes."""
+    counts = {}
     total = 0
+    for info in list(bot_scripts.values()):
+        proc = info.get('process') if isinstance(info, dict) else None
+        if proc is None:
+            continue
+        try:
+            alive = proc.poll() is None
+        except Exception:
+            alive = False
+        if alive:
+            total += 1
+            owner = info.get('script_owner_id')
+            if owner is not None:
+                counts[owner] = counts.get(owner, 0) + 1
+    return total, counts
+
+def _launch_block_reason(script_owner_id, script_key):
+    """None = OK to launch. Otherwise a user-facing reason. Prevents OOM storms."""
+    if is_bot_running(script_owner_id, _key_file_name(script_key)):
+        return f"'{_key_file_name(script_key)}' is already running."
+    mem = _host_memory_percent()
+    if mem >= HOST_MEM_LIMIT_PERCENT:
+        logger.warning(f"[GUARD] Launch blocked: host RAM {mem:.0f}% >= {HOST_MEM_LIMIT_PERCENT}%")
+        return (f"Server is busy right now (memory {mem:.0f}%). "
+                "Please try again in a few minutes.")
+    total, counts = _running_counts()
+    if total >= MAX_RUNNING_TOTAL:
+        logger.warning(f"[GUARD] Launch blocked: {total} scripts running (cap {MAX_RUNNING_TOTAL})")
+        return (f"Server script limit reached ({total}/{MAX_RUNNING_TOTAL} running). "
+                "Please try again later.")
+    if script_owner_id != OWNER_ID and counts.get(script_owner_id, 0) >= MAX_RUNNING_PER_USER:
+        return (f"You already have {MAX_RUNNING_PER_USER} scripts running. "
+                "Stop one first (limit: MAX_RUNNING_PER_USER).")
+    return None
+
+def _key_file_name(script_key):
+    # script_key is "<owner_id>_<file_name>"; file names may contain underscores.
+    return script_key.split('_', 1)[1] if '_' in script_key else script_key
+
+def get_folder_size(folder, exclude=None):
+    """Total size (bytes) of all files inside the folder, including subfolders.
+
+    Cached for 30s: the storage monitor and welcome loop call this constantly,
+    and walking a tree with node_modules thousands of times is a top VPS CPU sink.
+    Pass exclude=... to bypass the cache (fresh exact measurement).
+    """
     if not os.path.isdir(folder):
         return 0
+    excl = {os.path.abspath(p) for p in (exclude or [])}
+    cache_key = os.path.abspath(folder)
+    now = time.time()
+    if not excl:
+        hit = _FOLDER_SIZE_CACHE.get(cache_key)
+        if hit and now - hit[0] < _FOLDER_SIZE_TTL:
+            return hit[1]
+    total = 0
     for root, _, files in os.walk(folder):
         for fname in files:
             if fname.endswith('.log'):   # script logs not counted (they grew and caused auto-stops)
@@ -917,7 +1016,12 @@ def get_folder_size(folder, exclude=None):
                 total += os.path.getsize(fp)
             except OSError:
                 pass
+    if not excl:
+        _FOLDER_SIZE_CACHE[cache_key] = (now, total)
     return total
+
+_FOLDER_SIZE_CACHE = {}
+_FOLDER_SIZE_TTL = 30
 
 def get_user_storage_used(user_id):
     """Total size of the user's folder: uploads, script logs, node_modules, everything."""
@@ -2088,6 +2192,11 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
     if storage_blocks_run(script_owner_id):
         _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), FREE_STORAGE_LIMIT, 0) + f"\n\n'{file_name}' did not start.")
         return
+    _block = _launch_block_reason(script_owner_id, script_key)
+    if _block:
+        logger.warning(f"[GUARD] Not starting {script_key}: {_block}")
+        _safe_reply(message_obj_for_reply, f"⛔ {_block}")
+        return
 
     try:
         if not os.path.exists(script_path):
@@ -2097,49 +2206,19 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
              return
 
         if attempt == 1:
-            check_command = [sys.executable, script_path]
-            logger.info(f"Running Python pre-check: {' '.join(check_command)}")
-            check_proc = None
+            # Syntax check ONLY - never execute user code as a "pre-check".
+            # (The old 5s execution pass ran every script twice, leaked child
+            # processes on timeout, and was a major VPS load/OOM source.)
+            # Missing-module installs are handled by the zip requirements
+            # setup + startup self-heal instead.
             try:
-                check_proc = subprocess.Popen(check_command, cwd=os.path.dirname(script_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore')
-                stdout, stderr = check_proc.communicate(timeout=5)
-                return_code = check_proc.returncode
-                logger.info(f"Python Pre-check early. RC: {return_code}. Stderr: {stderr[:200]}...")
-                if return_code != 0 and stderr and 'EOFError' not in stderr:
-                    match_py = re.search(r"ModuleNotFoundError: No module named '(.+?)'", stderr)
-                    if match_py:
-                        module_name = match_py.group(1).strip().strip("'\"")
-                        logger.info(f"Detected missing Python module: {module_name}")
-                        success, _ = attempt_install_pip(module_name, message_obj_for_reply)
-                        if success:
-                            logger.info(f"Install OK for {module_name}. Retrying run_script...")
-                            _safe_reply(message_obj_for_reply, f"🔄 Install successful. Retrying '{file_name}'...")
-                            time.sleep(2)
-                            threading.Thread(target=run_script, args=(script_path, script_owner_id, user_folder, file_name, message_obj_for_reply, attempt + 1)).start()
-                            return
-                        else:
-                            _safe_reply(message_obj_for_reply, f"❌ Install failed. Cannot run '{file_name}'.")
-                            return
-                    else:
-                         error_summary = stderr[:500]
-                         _safe_reply(message_obj_for_reply, f"❌ Error in script pre-check for '{file_name}':\n```\n{error_summary}\n```\nFix the script.", parse_mode='Markdown')
-                         return
-            except subprocess.TimeoutExpired:
-                logger.info("Python Pre-check timed out (>5s), imports likely OK. Killing check process.")
-                if check_proc and check_proc.poll() is None: check_proc.kill(); check_proc.communicate()
-                logger.info("Python Check process killed. Proceeding to long run.")
-            except FileNotFoundError:
-                 logger.error(f"Python interpreter not found: {sys.executable}")
-                 _safe_reply(message_obj_for_reply, f"❌ Error: Python interpreter '{sys.executable}' not found.")
-                 return
+                with open(script_path, 'r', encoding='utf-8', errors='ignore') as _f:
+                    compile(_f.read(), script_path, 'exec')
+            except SyntaxError as e:
+                _safe_reply(message_obj_for_reply, f"❌ Syntax error in '{file_name}':\n```\n{e}\n```\nFix the script.", parse_mode='Markdown')
+                return
             except Exception as e:
-                 logger.error(f"Error in Python pre-check for {script_key}: {e}", exc_info=True)
-                 _safe_reply(message_obj_for_reply, f"❌ Unexpected error in script pre-check for '{file_name}': {e}")
-                 return
-            finally:
-                 if check_proc and check_proc.poll() is None:
-                     logger.warning(f"Python Check process {check_proc.pid} still running. Killing.")
-                     check_proc.kill(); check_proc.communicate()
+                logger.warning(f"Syntax check skipped for {script_key}: {e}")
 
         logger.info(f"Starting long-running Python process for {script_key}")
         log_file_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
@@ -2206,6 +2285,11 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
     if storage_blocks_run(script_owner_id):
         _safe_reply(message_obj_for_reply, storage_limit_message(get_user_storage_used(script_owner_id), FREE_STORAGE_LIMIT, 0) + f"\n\n'{file_name}' did not start.")
         return
+    _block = _launch_block_reason(script_owner_id, script_key)
+    if _block:
+        logger.warning(f"[GUARD] Not starting {script_key}: {_block}")
+        _safe_reply(message_obj_for_reply, f"⛔ {_block}")
+        return
 
     try:
         if not os.path.exists(script_path):
@@ -2215,51 +2299,25 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
              return
 
         if attempt == 1:
-            check_command = ['node', script_path]
-            logger.info(f"Running JS pre-check: {' '.join(check_command)}")
-            check_proc = None
+            # Syntax check ONLY via `node --check` - never execute user code
+            # as a "pre-check" (old behaviour ran every script twice and
+            # leaked child processes, overloading small VPS hosts).
             try:
-                check_proc = subprocess.Popen(check_command, cwd=os.path.dirname(script_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore')
-                stdout, stderr = check_proc.communicate(timeout=5)
-                return_code = check_proc.returncode
-                logger.info(f"JS Pre-check early. RC: {return_code}. Stderr: {stderr[:200]}...")
-                if return_code != 0 and stderr and 'EOFError' not in stderr:
-                    match_js = re.search(r"Cannot find module '(.+?)'", stderr)
-                    if match_js:
-                        module_name = match_js.group(1).strip().strip("'\"")
-                        if not module_name.startswith('.') and not module_name.startswith('/'):
-                             logger.info(f"Detected missing Node module: {module_name}")
-                             success, _ = attempt_install_npm(module_name, user_folder, message_obj_for_reply)
-                             if success:
-                                 logger.info(f"NPM Install OK for {module_name}. Retrying run_js_script...")
-                                 _safe_reply(message_obj_for_reply, f"🔄 NPM Install successful. Retrying '{file_name}'...")
-                                 time.sleep(2)
-                                 threading.Thread(target=run_js_script, args=(script_path, script_owner_id, user_folder, file_name, message_obj_for_reply, attempt + 1)).start()
-                                 return
-                             else:
-                                 _safe_reply(message_obj_for_reply, f"❌ NPM Install failed. Cannot run '{file_name}'.")
-                                 return
-                        else: logger.info(f"Skipping npm install for relative/core: {module_name}")
-                    error_summary = stderr[:500]
-                    _safe_reply(message_obj_for_reply, f"❌ Error in JS script pre-check for '{file_name}':\n```\n{error_summary}\n```\nFix script or install manually.", parse_mode='Markdown')
+                _chk = subprocess.run(['node', '--check', script_path],
+                                      capture_output=True, text=True, timeout=15,
+                                      encoding='utf-8', errors='ignore')
+                if _chk.returncode != 0:
+                    _safe_reply(message_obj_for_reply, f"❌ JS syntax error in '{file_name}':\n```\n{(_chk.stderr or _chk.stdout)[:500]}\n```\nFix the script.", parse_mode='Markdown')
                     return
-            except subprocess.TimeoutExpired:
-                logger.info("JS Pre-check timed out (>5s), imports likely OK. Killing check process.")
-                if check_proc and check_proc.poll() is None: check_proc.kill(); check_proc.communicate()
-                logger.info("JS Check process killed. Proceeding to long run.")
             except FileNotFoundError:
-                 error_msg = "❌ Error: 'node' not found. Ensure Node.js is installed for JS files."
-                 logger.error(error_msg)
-                 _safe_reply(message_obj_for_reply, error_msg)
-                 return
+                error_msg = "❌ Error: 'node' not found. Ensure Node.js is installed for JS files."
+                logger.error(error_msg)
+                _safe_reply(message_obj_for_reply, error_msg)
+                return
+            except subprocess.TimeoutExpired:
+                logger.warning(f"JS syntax check timed out for {script_key}; proceeding.")
             except Exception as e:
-                 logger.error(f"Error in JS pre-check for {script_key}: {e}", exc_info=True)
-                 _safe_reply(message_obj_for_reply, f"❌ Unexpected error in JS pre-check for '{file_name}': {e}")
-                 return
-            finally:
-                 if check_proc and check_proc.poll() is None:
-                     logger.warning(f"JS Check process {check_proc.pid} still running. Killing.")
-                     check_proc.kill(); check_proc.communicate()
+                logger.warning(f"JS syntax check skipped for {script_key}: {e}")
 
         logger.info(f"Starting long-running JS process for {script_key}")
         log_file_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
