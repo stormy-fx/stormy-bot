@@ -1,0 +1,14 @@
+# Secrets
+.env
+
+# Runtime data (database, uploads, backups, logs)
+inf/
+upload_bots/
+backups/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
